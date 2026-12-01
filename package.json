@@ -3,10 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev --hostname 127.0.0.1",
     "build": "next build",
-    "start": "next start",
-    "lint": "next lint"
+    "start": "next start --hostname 127.0.0.1",
+    "lint": "next lint",
+    "test": "npm run test:emissions",
+    "test:emissions": "tsc --module commonjs --moduleResolution node --target es2022 --outDir .test-build --skipLibCheck --esModuleInterop --types node src/lib/emissions.ts tests/emissions.test.ts && node --test .test-build/tests/emissions.test.js"
   },
   "dependencies": {
     "clsx": "^2.1.1",

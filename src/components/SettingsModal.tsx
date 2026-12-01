@@ -81,6 +81,9 @@ export function SettingsModal({
               onChange={(e) => onUpdateSettings({ apiKey: e.target.value })}
               className="w-full bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 rounded-lg px-3 py-2 text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-emerald-500"
             />
+            <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+              Local-only prototype: keys entered here stay in memory until reload and are sent to the configured AI provider. Do not expose this server through a LAN, tunnel, or shared device.
+            </p>
           </div>
 
           {/* Appearance / Theme */}
@@ -162,7 +165,7 @@ export function SettingsModal({
                 Deep Evidence Synthesis
               </span>
               <span className="text-[11px] text-zinc-500">
-                Queries peer-reviewed journals, Ecoinvent benchmarks, and IPCC reports.
+                Uses configured web search or Crossref abstracts when available.
               </span>
             </div>
             <button

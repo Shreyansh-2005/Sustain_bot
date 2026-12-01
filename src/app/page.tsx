@@ -68,7 +68,10 @@ export default function Home() {
       const savedSettings = localStorage.getItem(STORAGE_KEY_SETTINGS);
       if (savedSettings) {
         const parsedSettings = JSON.parse(savedSettings);
-        setSettings((prev) => ({ ...prev, ...parsedSettings }));
+        if (parsedSettings && typeof parsedSettings === "object") {
+          delete parsedSettings.apiKey;
+          setSettings((prev) => ({ ...prev, ...parsedSettings, apiKey: "" }));
+        }
       }
     } catch (e) {
       console.error("Failed to load local storage data:", e);
@@ -91,7 +94,12 @@ export default function Home() {
   useEffect(() => {
     if (!hasInitialized) return;
     try {
-      localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(settings));
+      const persistedSettings = { ...settings };
+      delete persistedSettings.apiKey;
+      localStorage.setItem(
+        STORAGE_KEY_SETTINGS,
+        JSON.stringify(persistedSettings)
+      );
     } catch (e) {
       console.error("Failed to save settings to local storage:", e);
     }
@@ -219,7 +227,8 @@ export default function Home() {
   const handleSendMessage = async (
     userText: string,
     attachments: UploadedFile[] = [],
-    enableWebResearch: boolean = true
+    enableWebResearch: boolean = true,
+    regenerateLastResponse = false
   ) => {
     if (!userText.trim() && attachments.length === 0) return;
     if (isStreaming) {
@@ -260,7 +269,14 @@ export default function Home() {
         c.id === convId
           ? {
               ...c,
-              messages: [...c.messages, userMessage],
+              messages: regenerateLastResponse
+                ? c.messages.slice(
+                    0,
+                    c.messages[c.messages.length - 1]?.role === "assistant"
+                      ? -1
+                      : c.messages.length
+                  )
+                : [...c.messages, userMessage],
               updatedAt: new Date().toISOString(),
             }
           : c
@@ -275,19 +291,19 @@ export default function Home() {
         {
           id: "step-1",
           label: "Searching scientific sources",
-          detail: "Querying peer-reviewed literature and LCA databases...",
+          detail: "Waiting for the configured research provider...",
           status: "active",
         },
         {
           id: "step-2",
           label: "Reading research data",
-          detail: "Examining environmental benchmarks and institutional reports...",
+          detail: "Reviewing source material returned by search...",
           status: "pending",
         },
         {
           id: "step-3",
           label: "Analyzing evidence",
-          detail: "Synthesizing cradle-to-grave emissions and trade-offs...",
+          detail: "Checking which sources support the response...",
           status: "pending",
         },
         {
@@ -366,7 +382,7 @@ export default function Home() {
         let errorMessage = errorData.message || `Server error (${res.status})`;
 
         if (errorData.error === "API_KEY_MISSING" || errorData.error === "OPENAI_API_KEY_MISSING") {
-          errorMessage = `### ⚠️ API Key Missing\n\nTo enable genuine AI research and live web search, please provide your **Groq API Key** (starts with \`gsk_\`) or **OpenAI API Key**:\n\n1. Add \`GROQ_API_KEY=gsk_...\` or \`OPENAI_API_KEY=sk-...\` to \`.env.local\` in the project root, **OR**\n2. Open **Settings** (⚙️ bottom-left) and paste your key in the **AI API Key** field.\n\nOnce added, your questions will stream real, evidence-backed answers with live scientific search and citations.`;
+          errorMessage = `### ⚠️ API Key Missing\n\nAdd your provider key in **Settings** or configure it in the local \`.env.local\` file. Live research is only reported when the provider returns verifiable sources.`;
         }
 
         setConversations((prev) =>
@@ -597,6 +613,7 @@ export default function Home() {
                           (m.content ? m.content + "\n\n" : "") +
                           `⚠️ **Error during generation:** ${data.message}`,
                         isStreaming: false,
+                        research: undefined,
                       };
                     }),
                   };
@@ -610,7 +627,10 @@ export default function Home() {
       }
     } catch (fetchErr: any) {
       if (fetchErr.name !== "AbortError") {
-        console.error("Fetch streaming error:", fetchErr);
+        console.error(
+          "Fetch streaming error:",
+          fetchErr instanceof Error ? fetchErr.message : "Unknown request error"
+        );
         setConversations((prev) =>
           prev.map((c) => {
             if (c.id !== convId) return c;
@@ -642,20 +662,12 @@ export default function Home() {
       .reverse()
       .find((m) => m.role === "user");
     if (lastUserMsg) {
-      // Remove last assistant message
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === activeConversation.id
-            ? {
-                ...c,
-                messages: c.messages.filter(
-                  (_, idx) => idx !== c.messages.length - 1
-                ),
-              }
-            : c
-        )
+      handleSendMessage(
+        lastUserMsg.content,
+        lastUserMsg.attachments,
+        settings.enableDeepResearch,
+        true
       );
-      handleSendMessage(lastUserMsg.content, lastUserMsg.attachments, settings.enableDeepResearch);
     }
   };
 

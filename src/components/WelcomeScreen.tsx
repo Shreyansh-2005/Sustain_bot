@@ -57,13 +57,13 @@ export function WelcomeScreen({ onSelectQuestion }: WelcomeScreenProps) {
         <div className="flex flex-wrap items-center justify-center gap-2 mt-4 text-xs text-zinc-500 dark:text-zinc-400 font-mono">
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-100 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700/80">
             <ShieldCheck className="w-3 h-3 text-emerald-600" />
-            ISO 14040/44 Compliant
+            ISO 14040/44 Guidance
           </span>
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-100 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700/80">
-            GHG Protocol Scopes 1-3
+            GHG Protocol-Aware
           </span>
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-100 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700/80">
-            Peer-Reviewed Citations
+            Source-Linked Answers
           </span>
         </div>
       </div>

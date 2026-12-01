@@ -33,13 +33,13 @@ export function CitationList({
   const getSourceTypeBadge = (type?: Citation["type"]) => {
     switch (type) {
       case "journal":
-        return "Peer-Reviewed";
+        return "Journal Article";
       case "report":
-        return "Agency Report";
+        return "Report";
       case "lca-database":
         return "LCI Database";
       default:
-        return "Verified";
+        return "Web Source";
     }
   };
 
@@ -48,7 +48,7 @@ export function CitationList({
       <div className="flex items-center justify-between mb-3">
         <h4 className="text-xs font-semibold tracking-wide text-zinc-500 dark:text-zinc-400 uppercase flex items-center gap-1.5">
           <BookOpen className="w-3.5 h-3.5" />
-          <span>Scientific Sources & LCA References</span>
+          <span>Sources & Citations</span>
           <span className="font-mono text-[10px] text-zinc-400">({citations.length})</span>
         </h4>
         <span className="text-[11px] text-zinc-400 dark:text-zinc-500 hidden sm:inline">

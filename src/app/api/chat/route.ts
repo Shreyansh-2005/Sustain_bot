@@ -1,29 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import OpenAI from "openai";
+import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
+import { Citation } from "@/types/chat";
 import { searchScientificSources, WebSource } from "@/lib/search";
 
 export const runtime = "nodejs";
 
-const SUSTAINABILITY_SYSTEM_PROMPT = `You are SustainAI, an advanced AI research assistant specialized in sustainability, Environmental Science, Life Cycle Assessment (LCA), carbon accounting, and circular engineering.
+const SUSTAINABILITY_SYSTEM_PROMPT = `You are SustainAI, an AI research assistant specializing in sustainability, environmental science, life-cycle assessment (LCA), carbon accounting, and circular engineering.
 
-Core Mandate:
-1. Objectivity, Nuance & Life Cycle Perspective:
-   - Never make superficial or blanket declarations that a product, technology, or material is purely "green", "clean", "sustainable", or "unsustainable".
-   - Evaluate multi-criteria trade-offs across all lifecycle stages: raw material extraction, refining/processing, manufacturing, freight logistics, operational use phase, and end-of-life (reuse, mechanical recycling, chemical recycling, landfill, incineration).
-   - Consider multiple environmental dimensions: Global Warming Potential (GWP in kg CO2eq), freshwater consumption, soil acidification, aquatic eutrophication, ecotoxicity, and abiotic mineral depletion.
-
-2. Rigorous Scientific Grounding:
-   - Draw upon established scientific frameworks: ISO 14040/14044 (LCA), GHG Protocol (Scopes 1, 2, and 3), and IPCC AR6 Assessment Reports.
-   - Reference real publications, peer-reviewed journals (e.g. Nature, Science, Journal of Industrial Ecology), institutional bodies (IEA, UNEP, EPA), or life cycle inventory databases (Ecoinvent, GREET).
-   - NEVER fabricate statistics, phantom citations, or broken URLs. If data is limited or regional estimates vary, explicitly communicate the uncertainty, assumptions, and boundary limits.
-
-3. Grid & Regional Sensitivity:
-   - Remind the user when environmental performance depends critically on the regional electricity grid carbon intensity (g CO2/kWh), supply chain geography, or local municipal waste infrastructure.
-
-4. Formatting & Presentation:
-   - Use clean, structured Markdown with clear headings (###), bold emphasis, bullet points, and concise comparative tables when comparing two or more materials, technologies, or lifecycles.
-   - When citing web search sources provided in context, embed in-text citation markers like [1], [2] corresponding to the sources.
-   - At the very end of your response, always provide exactly 3 suggested follow-up research questions formatted as a JSON block:
+Core mandate:
+1. Evaluate trade-offs across life-cycle stages and environmental dimensions. Avoid blanket claims that a product or material is simply "green" or "sustainable".
+2. Never fabricate statistics, publications, citations, or URLs. Explain uncertainty, assumptions, and system boundaries.
+3. Consider regional electricity carbon intensity, supply-chain geography, and local waste infrastructure where relevant.
+4. Use clear Markdown and concise comparative tables where useful.
+5. End with exactly three suggested follow-up questions in this format:
 \`\`\`follow_ups
 [
   "First insightful follow-up question?",
@@ -32,19 +22,105 @@ Core Mandate:
 ]
 \`\`\``;
 
+type Provider = "openrouter" | "groq" | "openai";
+type ChatMessage = { role: "user" | "assistant"; content: string };
+
 interface ChatRequestBody {
-  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  messages: ChatMessage[];
   enableWebResearch?: boolean;
   lcaStandard?: string;
   gridCarbonIntensity?: string;
   apiKey?: string;
-  apiProvider?: "auto" | "openrouter" | "groq" | "openai";
+  apiProvider?: "auto" | Provider;
   customModel?: string;
+}
+
+interface OpenAIWebAnnotation {
+  start_index: number;
+  end_index: number;
+  title?: string;
+  url: string;
+}
+
+function getCitedSources(answer: string, sources: WebSource[]): WebSource[] {
+  const citedIds = Array.from(
+    new Set(Array.from(answer.matchAll(/\[(\d+)\]/g), (match) => Number(match[1])))
+  );
+  const sourceIds = new Set(sources.map((source) => source.id));
+
+  if (citedIds.length === 0) {
+    throw new Error(
+      "Web research could not be verified: the response did not cite any retrieved sources."
+    );
+  }
+  if (citedIds.some((id) => !sourceIds.has(id))) {
+    throw new Error(
+      "Web research could not be verified: the response included a citation that was not retrieved."
+    );
+  }
+
+  return sources.filter((source) => citedIds.includes(source.id));
+}
+
+function parseWebUrl(rawUrl: string): URL | null {
+  try {
+    const url = new URL(rawUrl);
+    return url.protocol === "https:" || url.protocol === "http:" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function citeOpenAIAnnotations(
+  answer: string,
+  annotations: OpenAIWebAnnotation[],
+  sourceDetails: Map<string, { title?: string; snippet?: string }>
+): { answer: string; citations: Citation[] } {
+  const sortedAnnotations = [...annotations].sort(
+    (a, b) => a.start_index - b.start_index
+  );
+  const citations: Citation[] = [];
+  const citationIds = new Map<string, number>();
+  const markers: Array<{ position: number; id: number }> = [];
+
+  for (const annotation of sortedAnnotations) {
+    const url = parseWebUrl(annotation.url);
+    if (!url || annotation.end_index < 0 || annotation.end_index >= answer.length) {
+      continue;
+    }
+
+    let id = citationIds.get(url.href);
+    if (!id) {
+      id = citations.length + 1;
+      citationIds.set(url.href, id);
+      const details = sourceDetails.get(url.href);
+      const domain = url.hostname.replace(/^www\./, "");
+      citations.push({
+        id,
+        title: annotation.title || details?.title || domain,
+        url: url.href,
+        snippet: details?.snippet || "",
+        source: domain,
+        year: "n.d.",
+      });
+    }
+    markers.push({ position: annotation.end_index + 1, id });
+  }
+
+  let citedAnswer = answer;
+  for (const marker of markers.sort((a, b) => b.position - a.position)) {
+    citedAnswer =
+      citedAnswer.slice(0, marker.position) +
+      ` [${marker.id}]` +
+      citedAnswer.slice(marker.position);
+  }
+
+  return { answer: citedAnswer, citations };
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const body: ChatRequestBody = await req.json();
+    const body = (await req.json()) as ChatRequestBody;
     const {
       messages,
       enableWebResearch = true,
@@ -55,63 +131,26 @@ export async function POST(req: NextRequest) {
       customModel,
     } = body;
 
-    // 1. Resolve API key and detect provider (OpenRouter, Groq, or OpenAI)
-    let resolvedKey = apiKey?.trim();
-    let provider: "openrouter" | "groq" | "openai" = "openai";
-
-    if (apiProvider && apiProvider !== "auto") {
-      provider = apiProvider;
-      if (!resolvedKey) {
-        if (provider === "openrouter") resolvedKey = process.env.OPENROUTER_API_KEY?.trim();
-        else if (provider === "groq") resolvedKey = process.env.GROQ_API_KEY?.trim();
-        else if (provider === "openai") resolvedKey = process.env.OPENAI_API_KEY?.trim();
-      }
-    } else {
-      // Auto-detect based on key prefix or environment variables
-      if (resolvedKey) {
-        if (resolvedKey.startsWith("sk-or-")) {
-          provider = "openrouter";
-        } else if (resolvedKey.startsWith("gsk_")) {
-          provider = "groq";
-        } else {
-          provider = "openai";
-        }
-      } else if (process.env.OPENROUTER_API_KEY?.trim()) {
-        resolvedKey = process.env.OPENROUTER_API_KEY.trim();
-        provider = "openrouter";
-      } else if (process.env.GROQ_API_KEY?.trim()) {
-        resolvedKey = process.env.GROQ_API_KEY.trim();
-        provider = "groq";
-      } else if (process.env.OPENAI_API_KEY?.trim()) {
-        resolvedKey = process.env.OPENAI_API_KEY.trim();
-        provider = "openai";
-      }
-    }
-
-    if (!resolvedKey) {
+    if (
+      !Array.isArray(messages) ||
+      messages.length === 0 ||
+      messages.some(
+        (message) =>
+          !message ||
+          !["user", "assistant"].includes(message.role) ||
+          typeof message.content !== "string"
+      )
+    ) {
       return NextResponse.json(
-        {
-          error: "API_KEY_MISSING",
-          message:
-            "No API key found. Please provide an OpenRouter key (sk-or-v1-...), Groq key (gsk_...), or OpenAI key in Settings or .env.local.",
-        },
-        { status: 401 }
-      );
-    }
-
-    if (!messages || !Array.isArray(messages) || messages.length === 0) {
-      return NextResponse.json(
-        { error: "INVALID_REQUEST", message: "Messages array is required." },
+        { error: "INVALID_REQUEST", message: "A valid messages array is required." },
         { status: 400 }
       );
     }
 
-    // Limit messages history
-    const recentMessages = messages.slice(-14).map((m) => ({
-      role: m.role,
-      content: m.content.slice(0, 8000),
+    const recentMessages = messages.slice(-14).map((message) => ({
+      role: message.role,
+      content: message.content.slice(0, 8000),
     }));
-
     const lastUserMessage = recentMessages[recentMessages.length - 1];
     if (lastUserMessage.role !== "user") {
       return NextResponse.json(
@@ -120,346 +159,322 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Context instructions
+    let resolvedKey = apiKey?.trim();
+    let provider: Provider = "openai";
+
+    if (apiProvider !== "auto") {
+      provider = apiProvider;
+      if (!resolvedKey) {
+        resolvedKey =
+          provider === "openrouter"
+            ? process.env.OPENROUTER_API_KEY?.trim()
+            : provider === "groq"
+            ? process.env.GROQ_API_KEY?.trim()
+            : process.env.OPENAI_API_KEY?.trim();
+      }
+    } else if (resolvedKey) {
+      provider = resolvedKey.startsWith("sk-or-")
+        ? "openrouter"
+        : resolvedKey.startsWith("gsk_")
+        ? "groq"
+        : "openai";
+    } else if (process.env.OPENROUTER_API_KEY?.trim()) {
+      resolvedKey = process.env.OPENROUTER_API_KEY.trim();
+      provider = "openrouter";
+    } else if (process.env.GROQ_API_KEY?.trim()) {
+      resolvedKey = process.env.GROQ_API_KEY.trim();
+      provider = "groq";
+    } else if (process.env.OPENAI_API_KEY?.trim()) {
+      resolvedKey = process.env.OPENAI_API_KEY.trim();
+      provider = "openai";
+    }
+
+    if (!resolvedKey) {
+      return NextResponse.json(
+        {
+          error: "API_KEY_MISSING",
+          message:
+            "No API key found. Add a provider key in Settings or configure it in the local .env.local file.",
+        },
+        { status: 401 }
+      );
+    }
+
     let customInstructions = SUSTAINABILITY_SYSTEM_PROMPT;
     if (lcaStandard) {
-      customInstructions += `\n\nUser Preferred LCA Standard: ${lcaStandard}. Apply its boundary and allocation rules.`;
+      customInstructions += `\n\nPreferred LCA standard: ${lcaStandard}. Apply its relevant boundaries and allocation rules.`;
     }
     if (gridCarbonIntensity) {
-      customInstructions += `\nUser Baseline Grid Intensity: ${gridCarbonIntensity}. Use this when computing operational emissions.`;
+      customInstructions += `\nBaseline grid intensity: ${gridCarbonIntensity}. Use this when estimating operational emissions.`;
+    }
+    if (!enableWebResearch) {
+      customInstructions +=
+        "\n\nNo web research is being performed. Do not claim that sources were verified, and do not invent citations.";
     }
 
     const encoder = new TextEncoder();
-
     const stream = new ReadableStream({
       async start(controller) {
-        const sendEvent = (data: Record<string, any>) => {
+        const sendEvent = (data: Record<string, unknown>) => {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
         };
 
         try {
-          // ==========================================
-          // A. OPENROUTER PROVIDER EXECUTION
-          // ==========================================
-          if (provider === "openrouter") {
-            const orModel =
+          if (provider === "openrouter" || provider === "groq") {
+            const sources = enableWebResearch
+              ? await (async () => {
+                  sendEvent({
+                    type: "research_status",
+                    step: "searching",
+                    label: "Searching Crossref",
+                    detail: "Finding journal articles with accessible abstracts...",
+                    query: lastUserMessage.content.slice(0, 80),
+                  });
+                  const results = await searchScientificSources(
+                    lastUserMessage.content,
+                    4
+                  );
+                  sendEvent({
+                    type: "research_status",
+                    step: "reading",
+                    label: "Reading article abstracts",
+                    detail: `Retrieved ${results.length} journal article abstracts.`,
+                  });
+                  return results;
+                })()
+              : [];
+
+            const sourceContext =
+              sources.length > 0
+                ? `\n\nRETRIEVED JOURNAL ARTICLE ABSTRACTS:\n${sources
+                    .map(
+                      (source) =>
+                        `[${source.id}] ${source.title}\nJournal: ${source.source} (${source.year})\nDOI link: ${source.url}\nAbstract: ${source.snippet}`
+                    )
+                    .join("\n\n")}\n\nUse these abstracts as your research evidence. Cite only these sources with their matching numeric markers. Do not claim to have read the full articles. If they do not support a claim, say so.`
+                : "";
+            const providerInstructions = `${customInstructions}${sourceContext}`;
+            const client = new OpenAI({
+              apiKey: resolvedKey,
+              ...(provider === "openrouter"
+                ? {
+                    baseURL: "https://openrouter.ai/api/v1",
+                    defaultHeaders: {
+                      "HTTP-Referer": "http://localhost:3000",
+                      "X-Title": "SustainAI Sustainability Research",
+                    },
+                  }
+                : { baseURL: "https://api.groq.com/openai/v1" }),
+            });
+            const model =
               customModel ||
-              process.env.OPENROUTER_MODEL ||
-              "meta-llama/llama-3.3-70b-instruct";
-
-            const orClient = new OpenAI({
-              apiKey: resolvedKey,
-              baseURL: "https://openrouter.ai/api/v1",
-              defaultHeaders: {
-                "HTTP-Referer": "http://localhost:3000",
-                "X-Title": "SustainAI Sustainability Research",
-              },
-            });
-
-            let discoveredSources: WebSource[] = [];
-
-            if (enableWebResearch) {
-              sendEvent({
-                type: "research_status",
-                step: "searching",
-                label: "Querying scientific databases",
-                detail: `Searching CrossRef, scientific journals & databases for "${lastUserMessage.content.slice(0, 45)}"...`,
-                query: lastUserMessage.content.slice(0, 50),
-              });
-
-              discoveredSources = await searchScientificSources(lastUserMessage.content, 4);
-
-              if (discoveredSources.length > 0) {
-                sendEvent({
-                  type: "research_status",
-                  step: "reading",
-                  label: "Reading research data",
-                  detail: `Retrieved ${discoveredSources.length} peer-reviewed publications and environmental datasets.`,
-                });
-
-                for (const src of discoveredSources) {
-                  sendEvent({ type: "citation", citation: src });
-                }
-
-                sendEvent({
-                  type: "research_status",
-                  step: "analyzing",
-                  label: "Synthesizing evidence",
-                  detail: "Analyzing life-cycle boundaries, carbon intensity, and trade-offs...",
-                });
-              }
-            }
-
-            let systemPromptWithSources = customInstructions;
-            if (discoveredSources.length > 0) {
-              const sourcesText = discoveredSources
-                .map(
-                  (s) =>
-                    `[${s.id}] Title: ${s.title}\nSource/Journal: ${s.source} (${s.year})\nURL: ${s.url}\nSummary: ${s.snippet}`
-                )
-                .join("\n\n");
-
-              systemPromptWithSources += `\n\nREAL RETRIEVED SCIENTIFIC SOURCES:\n${sourcesText}\n\nIMPORTANT: Use these verified sources to ground your answer and cite them using in-text markers like [1], [2] matching the numbers above.`;
-            }
-
-            const orMessages: any[] = [
-              { role: "system", content: systemPromptWithSources },
+              (provider === "openrouter"
+                ? process.env.OPENROUTER_MODEL || "meta-llama/llama-3.3-70b-instruct"
+                : process.env.GROQ_MODEL || "llama-3.3-70b-versatile");
+            const chatMessages: ChatCompletionMessageParam[] = [
+              { role: "system", content: providerInstructions },
               ...recentMessages,
             ];
-
-            sendEvent({
-              type: "research_status",
-              step: "preparing",
-              label: "Preparing response",
-              detail: "Synthesizing evidence and life-cycle benchmarks...",
-              isComplete: true,
-            });
-
-            const chatStream = await orClient.chat.completions.create({
-              model: orModel,
-              messages: orMessages,
+            const response = await client.chat.completions.create({
+              model,
+              messages: chatMessages,
               temperature: 0.3,
               stream: true,
             });
 
-            for await (const chunk of chatStream) {
-              const deltaText = chunk.choices[0]?.delta?.content;
-              if (deltaText) {
-                sendEvent({ type: "text_delta", delta: deltaText });
-              }
+            let answer = "";
+            for await (const chunk of response) {
+              const delta = chunk.choices[0]?.delta?.content;
+              if (typeof delta !== "string" || !delta) continue;
+              if (enableWebResearch) answer += delta;
+              else sendEvent({ type: "text_delta", delta });
             }
-
-            sendEvent({ type: "done", citations: discoveredSources });
-            controller.close();
-            return;
-          }
-
-          // ==========================================
-          // B. GROQ PROVIDER EXECUTION
-          // ==========================================
-          if (provider === "groq") {
-            const groqModel =
-              customModel || process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
-            const groqClient = new OpenAI({
-              apiKey: resolvedKey,
-              baseURL: "https://api.groq.com/openai/v1",
-            });
-
-            let discoveredSources: WebSource[] = [];
 
             if (enableWebResearch) {
+              const citedSources = getCitedSources(answer, sources);
               sendEvent({
                 type: "research_status",
-                step: "searching",
-                label: "Querying scientific databases",
-                detail: `Searching CrossRef, scientific journals & databases for "${lastUserMessage.content.slice(0, 45)}"...`,
-                query: lastUserMessage.content.slice(0, 50),
+                step: "analyzing",
+                label: "Sources cited in response",
+                detail: `The response cites ${citedSources.length} retrieved abstracts.`,
               });
-
-              discoveredSources = await searchScientificSources(lastUserMessage.content, 4);
-
-              if (discoveredSources.length > 0) {
-                sendEvent({
-                  type: "research_status",
-                  step: "reading",
-                  label: "Reading research data",
-                  detail: `Retrieved ${discoveredSources.length} peer-reviewed publications and environmental datasets.`,
-                });
-
-                for (const src of discoveredSources) {
-                  sendEvent({ type: "citation", citation: src });
-                }
-
-                sendEvent({
-                  type: "research_status",
-                  step: "analyzing",
-                  label: "Synthesizing evidence",
-                  detail: "Analyzing life-cycle boundaries, carbon intensity, and trade-offs...",
-                });
+              for (const source of citedSources) {
+                sendEvent({ type: "citation", citation: source });
               }
+              sendEvent({ type: "text_delta", delta: answer });
             }
 
-            let groqSystemPrompt = customInstructions;
-            if (discoveredSources.length > 0) {
-              const sourcesText = discoveredSources
-                .map(
-                  (s) =>
-                    `[${s.id}] Title: ${s.title}\nSource/Journal: ${s.source} (${s.year})\nURL: ${s.url}\nSummary: ${s.snippet}`
-                )
-                .join("\n\n");
-
-              groqSystemPrompt += `\n\nREAL RETRIEVED SCIENTIFIC SOURCES:\n${sourcesText}\n\nIMPORTANT: Use these verified sources to ground your answer and cite them using in-text markers like [1], [2] matching the numbers above.`;
-            }
-
-            const groqMessages: any[] = [
-              { role: "system", content: groqSystemPrompt },
-              ...recentMessages,
-            ];
-
-            sendEvent({
-              type: "research_status",
-              step: "preparing",
-              label: "Preparing response",
-              detail: "Synthesizing evidence and life-cycle benchmarks...",
-              isComplete: true,
-            });
-
-            const chatStream = await groqClient.chat.completions.create({
-              model: groqModel,
-              messages: groqMessages,
-              temperature: 0.3,
-              stream: true,
-            });
-
-            for await (const chunk of chatStream) {
-              const deltaText = chunk.choices[0]?.delta?.content;
-              if (deltaText) {
-                sendEvent({ type: "text_delta", delta: deltaText });
-              }
-            }
-
-            sendEvent({ type: "done", citations: discoveredSources });
+            sendEvent({ type: "done" });
             controller.close();
             return;
           }
 
-          // ==========================================
-          // C. OPENAI RESPONSES API EXECUTION
-          // ==========================================
-          const modelName = customModel || process.env.OPENAI_MODEL || "gpt-4o-mini";
-          const openai = new OpenAI({ apiKey: resolvedKey });
+          const client = new OpenAI({ apiKey: resolvedKey });
+          const openAIInstructions = enableWebResearch
+            ? `${customInstructions}\n\nUse the web search tool. Ground factual claims in sources actually opened or cited by that tool. Do not invent citation markers; the application will link returned source citations to the relevant text.`
+            : customInstructions;
+          const responseStream = await client.responses.create({
+            model: customModel || process.env.OPENAI_MODEL || "gpt-4o-mini",
+            input: recentMessages,
+            instructions: openAIInstructions,
+            tools: enableWebResearch ? [{ type: "web_search_preview" }] : undefined,
+            include: enableWebResearch
+              ? ["web_search_call.action.sources"]
+              : undefined,
+            stream: true,
+            max_tool_calls: 5,
+          });
 
-          const responseInput = recentMessages.map((m) => ({
-            role: m.role as "user" | "assistant",
-            content: m.content,
-          }));
-
-          const tools: any[] = enableWebResearch ? [{ type: "web_search_preview" }] : [];
-
-          let responseStream;
-          try {
-            responseStream = await openai.responses.create({
-              model: modelName,
-              input: responseInput,
-              instructions: customInstructions,
-              tools: tools.length > 0 ? tools : undefined,
-              include: enableWebResearch ? ["web_search_call.action.sources"] : undefined,
-              stream: true,
-              max_tool_calls: 5,
-            });
-          } catch (initErr: any) {
-            responseStream = await openai.responses.create({
-              model: modelName,
-              input: responseInput,
-              instructions: customInstructions,
-              stream: true,
-            });
-          }
-
-          const discoveredCitations: any[] = [];
-          const citationUrls = new Set<string>();
-          let citationCounter = 1;
+          let answer = "";
+          let responseCompleted = false;
+          let webSearchCompleted = false;
+          const annotations: OpenAIWebAnnotation[] = [];
+          const sourceDetails = new Map<
+            string,
+            { title?: string; snippet?: string }
+          >();
 
           for await (const event of responseStream) {
-            const evType = (event as any).type;
+            const eventData = event as unknown as {
+              type?: string;
+              delta?: unknown;
+              annotation?: Partial<OpenAIWebAnnotation> & { type?: string };
+              item?: {
+                type?: string;
+                action?: { sources?: unknown };
+              };
+            };
+            const eventType = eventData.type;
 
-            if (evType === "response.web_search_call.searching") {
-              const query = (event as any)?.query || "environmental research";
+            if (eventType === "response.web_search_call.searching") {
               sendEvent({
                 type: "research_status",
                 step: "searching",
-                label: "Searching scientific sources",
-                detail: `Querying literature for "${query}"...`,
-                query,
+                label: "Searching web sources",
+                detail: "Searching for relevant sustainability evidence...",
               });
-            } else if (evType === "response.web_search_call.in_progress") {
+            } else if (eventType === "response.web_search_call.in_progress") {
               sendEvent({
                 type: "research_status",
                 step: "reading",
-                label: "Reading research data",
-                detail: "Examining environmental benchmarks and LCA reports...",
+                label: "Reading web sources",
+                detail: "Reviewing source material returned by web search...",
               });
-            } else if (evType === "response.web_search_call.completed") {
+            } else if (eventType === "response.web_search_call.completed") {
+              webSearchCompleted = true;
               sendEvent({
                 type: "research_status",
                 step: "analyzing",
                 label: "Analyzing evidence",
-                detail: "Cross-checking emissions metrics and trade-offs...",
+                detail: "Matching cited claims to the sources returned by web search...",
               });
             }
 
-            if (evType === "response.output_item.done") {
-              const item = (event as any)?.item;
-              if (item?.type === "web_search_call" && item?.action?.sources) {
-                const sources = item.action.sources;
-                if (Array.isArray(sources)) {
-                  for (const src of sources) {
-                    if (src.url && !citationUrls.has(src.url)) {
-                      citationUrls.add(src.url);
-                      const domain = new URL(src.url).hostname.replace(/^www\./, "");
-                      const citeObj = {
-                        id: citationCounter++,
-                        title: src.title || domain,
-                        url: src.url,
-                        snippet: src.snippet || `Source data from ${domain}`,
-                        source: domain,
-                        year: new Date().getFullYear().toString(),
-                      };
-                      discoveredCitations.push(citeObj);
-                      sendEvent({ type: "citation", citation: citeObj });
-                    }
+            if (eventType === "response.output_item.done") {
+              const item = eventData.item;
+              const sources = item?.action?.sources;
+              if (item?.type === "web_search_call" && Array.isArray(sources)) {
+                for (const source of sources) {
+                  if (!source || typeof source !== "object") continue;
+                  const sourceRecord = source as Record<string, unknown>;
+                  const sourceUrl =
+                    typeof sourceRecord.url === "string"
+                      ? sourceRecord.url
+                      : "";
+                  const url = sourceUrl ? parseWebUrl(sourceUrl) : null;
+                  if (url) {
+                    sourceDetails.set(url.href, {
+                      title:
+                        typeof sourceRecord.title === "string"
+                          ? sourceRecord.title
+                          : undefined,
+                      snippet:
+                        typeof sourceRecord.snippet === "string"
+                          ? sourceRecord.snippet
+                          : undefined,
+                    });
                   }
                 }
               }
             }
 
-            if (evType === "response.output_text_annotation.added") {
-              const annotation = (event as any)?.annotation;
-              if (annotation?.type === "url_citation" && annotation?.url) {
-                if (!citationUrls.has(annotation.url)) {
-                  citationUrls.add(annotation.url);
-                  let domain = "Web Source";
-                  try {
-                    domain = new URL(annotation.url).hostname.replace(/^www\./, "");
-                  } catch {}
-                  const citeObj = {
-                    id: citationCounter++,
-                    title: annotation.title || domain,
-                    url: annotation.url,
-                    snippet: `Verified citation from ${domain}`,
-                    source: domain,
-                    year: new Date().getFullYear().toString(),
-                  };
-                  discoveredCitations.push(citeObj);
-                  sendEvent({ type: "citation", citation: citeObj });
-                }
+            if (eventType === "response.output_text.annotation.added") {
+              const annotation = eventData.annotation;
+              if (
+                annotation?.type === "url_citation" &&
+                typeof annotation.url === "string" &&
+                typeof annotation.start_index === "number" &&
+                typeof annotation.end_index === "number"
+              ) {
+                annotations.push({
+                  start_index: annotation.start_index,
+                  end_index: annotation.end_index,
+                  title:
+                    typeof annotation.title === "string"
+                      ? annotation.title
+                      : undefined,
+                  url: annotation.url,
+                });
               }
             }
 
-            if (evType === "response.text.delta") {
-              const delta = (event as any)?.delta;
-              if (delta) {
-                sendEvent({ type: "text_delta", delta });
+            if (eventType === "response.output_text.delta") {
+              const delta = eventData.delta;
+              if (typeof delta === "string") {
+                if (enableWebResearch) answer += delta;
+                else sendEvent({ type: "text_delta", delta });
               }
             }
 
-            if (evType === "response.completed") {
-              sendEvent({
-                type: "research_status",
-                step: "preparing",
-                label: "Preparing synthesis",
-                detail: "Finalizing response structure and citations...",
-                isComplete: true,
-              });
+            if (eventType === "response.failed") {
+              throw new Error("The AI provider could not complete the response.");
+            }
+            if (eventType === "response.completed") {
+              responseCompleted = true;
             }
           }
 
-          sendEvent({ type: "done", citations: discoveredCitations });
+          if (!responseCompleted) {
+            throw new Error("The AI provider ended the response unexpectedly.");
+          }
+
+          if (enableWebResearch) {
+            if (!webSearchCompleted) {
+              throw new Error(
+                "Web research could not be verified: the web search did not complete."
+              );
+            }
+            const cited = citeOpenAIAnnotations(answer, annotations, sourceDetails);
+            if (cited.citations.length === 0) {
+              throw new Error(
+                "Web research could not be verified: the response contained no citations from web search."
+              );
+            }
+            sendEvent({
+              type: "research_status",
+              step: "preparing",
+              label: "Preparing cited response",
+              detail: "Linking cited claims to the sources actually used...",
+              isComplete: true,
+            });
+            for (const citation of cited.citations) {
+              sendEvent({ type: "citation", citation });
+            }
+            sendEvent({ type: "text_delta", delta: cited.answer });
+          }
+
+          sendEvent({ type: "done" });
           controller.close();
-        } catch (streamErr: any) {
-          console.error("Chat API streaming error:", streamErr);
-          const errorMsg = streamErr?.message || "An error occurred while streaming response.";
-          sendEvent({ type: "error", message: errorMsg });
+        } catch (error) {
+          const rawMessage =
+            error instanceof Error ? error.message : "The request failed.";
+          const message = enableWebResearch
+            ? rawMessage.startsWith("Web research could not be verified")
+              ? rawMessage
+              : "Web research could not be verified because the AI or search provider failed. No answer was generated."
+            : "The AI provider could not complete the response. Please retry.";
+          console.error("Chat API streaming failed", provider);
+          sendEvent({ type: "error", message });
           controller.close();
         }
       },
@@ -472,12 +487,12 @@ export async function POST(req: NextRequest) {
         Connection: "keep-alive",
       },
     });
-  } catch (err: any) {
-    console.error("Chat API route error:", err);
+  } catch {
+    console.error("Chat API request failed.");
     return NextResponse.json(
       {
         error: "INTERNAL_SERVER_ERROR",
-        message: err?.message || "Failed to process chat request.",
+        message: "Failed to process chat request.",
       },
       { status: 500 }
     );

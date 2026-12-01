@@ -5,95 +5,118 @@ export interface WebSource {
   snippet: string;
   source: string;
   year: string;
-  type?: "journal" | "report" | "lca-database";
+  type: "journal";
+}
+
+interface CrossrefWork {
+  DOI?: string;
+  title?: string[];
+  abstract?: string;
+  type?: string;
+  "container-title"?: string[];
+  issued?: {
+    "date-parts"?: number[][];
+  };
+}
+
+function cleanAbstract(abstract: string): string {
+  return abstract
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&lt;[^&]*&gt;/gi, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 /**
- * Searches real scientific literature repositories (CrossRef REST API & Wikipedia)
- * for verified peer-reviewed publications, LCA studies, and empirical datasets.
+ * Search Crossref for journal articles with abstracts, so the model receives
+ * actual study text rather than generated descriptions of publication metadata.
  */
-export async function searchScientificSources(query: string, limit = 4): Promise<WebSource[]> {
-  const sources: WebSource[] = [];
-  const seenUrls = new Set<string>();
-  let idCounter = 1;
-
-  // Clean query for search
+export async function searchScientificSources(
+  query: string,
+  limit = 4
+): Promise<WebSource[]> {
   const cleanQuery = query
     .replace(/[?.,!]+/g, " ")
-    .replace(/\b(what|how|why|is|are|can|does|compare|the|of|in|to)\b/gi, "")
+    .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 80);
+    .slice(0, 120);
 
-  // 1. Query CrossRef for peer-reviewed academic journal articles
-  try {
-    const crossRefUrl = `https://api.crossref.org/works?query=${encodeURIComponent(cleanQuery)}&rows=3&mailto=sustainai@research.local`;
-    const res = await fetch(crossRefUrl, {
-      headers: { "User-Agent": "SustainAI-Research-Assistant/2.0 (mailto:sustainai@research.local)" },
-      signal: AbortSignal.timeout(3500),
-    });
-
-    if (res.ok) {
-      const data = await res.json();
-      const items = data?.message?.items || [];
-
-      for (const item of items) {
-        const title = item.title?.[0];
-        const doi = item.DOI;
-        const url = item.URL || (doi ? `https://doi.org/${doi}` : null);
-        const container = item["container-title"]?.[0] || item.publisher || "Academic Publication";
-        const year = item.issued?.["date-parts"]?.[0]?.[0]?.toString() || "2023";
-
-        if (title && url && !seenUrls.has(url)) {
-          seenUrls.add(url);
-          sources.push({
-            id: idCounter++,
-            title: title.slice(0, 140),
-            url,
-            snippet: `Peer-reviewed research in ${container}. Focuses on lifecycle metrics and empirical data.`,
-            source: container.slice(0, 45),
-            year,
-            type: "journal",
-          });
-        }
-      }
-    }
-  } catch (err) {
-    // Crossref timeout or error: continue to wikipedia
+  if (!cleanQuery) {
+    throw new Error("Web research could not be verified because the search query was empty.");
   }
 
-  // 2. Query Wikipedia API for verified scientific & environmental topics
+  let response: Response;
   try {
-    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanQuery)}&format=json&utf8=1`;
-    const res = await fetch(wikiUrl, {
-      signal: AbortSignal.timeout(3000),
+    const url = `https://api.crossref.org/works?query=${encodeURIComponent(cleanQuery)}&rows=12&select=DOI,title,abstract,type,container-title,issued`;
+    response = await fetch(url, {
+      headers: {
+        "User-Agent": "SustainAI-Research-Assistant/2.0",
+      },
+      signal: AbortSignal.timeout(6000),
     });
-
-    if (res.ok) {
-      const data = await res.json();
-      const items = data?.query?.search || [];
-
-      for (const item of items.slice(0, 2)) {
-        const pageTitle = item.title;
-        const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(pageTitle.replace(/ /g, "_"))}`;
-        const rawSnippet = (item.snippet || "").replace(/<[^>]+>/g, "").trim();
-
-        if (pageTitle && url && !seenUrls.has(url)) {
-          seenUrls.add(url);
-          sources.push({
-            id: idCounter++,
-            title: pageTitle,
-            url,
-            snippet: rawSnippet ? `${rawSnippet}...` : `Encyclopedic overview and environmental characteristics of ${pageTitle}.`,
-            source: "Wikipedia Science",
-            year: new Date().getFullYear().toString(),
-            type: "report",
-          });
-        }
-      }
-    }
-  } catch (err) {
-    // Wikipedia timeout
+  } catch (error) {
+    const reason =
+      error instanceof Error && error.name === "TimeoutError"
+        ? "Crossref search timed out."
+        : "Crossref search is unavailable.";
+    throw new Error(`Web research could not be verified: ${reason}`);
   }
 
-  return sources.slice(0, limit);
+  if (!response.ok) {
+    throw new Error(
+      `Web research could not be verified: Crossref returned HTTP ${response.status}.`
+    );
+  }
+
+  const data = (await response.json()) as {
+    message?: { items?: CrossrefWork[] };
+  };
+  const works = data.message?.items || [];
+  const sources: WebSource[] = [];
+  const seenDois = new Set<string>();
+
+  for (const work of works) {
+    const title = work.title?.[0]?.trim();
+    const doi = work.DOI?.trim();
+    const abstract = work.abstract ? cleanAbstract(work.abstract) : "";
+
+    if (
+      work.type !== "journal-article" ||
+      !title ||
+      !doi ||
+      !/^10\.\d{4,9}\/\S+$/i.test(doi) ||
+      abstract.length < 100 ||
+      seenDois.has(doi.toLowerCase())
+    ) {
+      continue;
+    }
+
+    const container = work["container-title"]?.[0]?.trim();
+    const year = work.issued?.["date-parts"]?.[0]?.[0]?.toString() || "n.d.";
+    seenDois.add(doi.toLowerCase());
+    sources.push({
+      id: sources.length + 1,
+      title,
+      url: `https://doi.org/${encodeURI(doi)}`,
+      snippet: abstract.slice(0, 2400),
+      source: container || "Journal article",
+      year,
+      type: "journal",
+    });
+
+    if (sources.length >= limit) break;
+  }
+
+  if (sources.length === 0) {
+    throw new Error(
+      "Web research could not be verified: Crossref returned no matching journal articles with accessible abstracts."
+    );
+  }
+
+  return sources;
 }

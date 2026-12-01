@@ -298,7 +298,7 @@ export function Sidebar({
         <div className="flex items-center justify-between px-2.5 text-[10px] text-zinc-400">
           <span className="flex items-center gap-1.5">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            Verified LCA Databases
+            Sources linked when available
           </span>
           <span className="font-mono">v2.4.0</span>
         </div>
