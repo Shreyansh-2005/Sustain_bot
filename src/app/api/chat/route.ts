@@ -10,7 +10,7 @@ import type {
   PendingClarification,
   ClarificationPrompt,
 } from "@/types/chat";
-import { searchScientificSources, WebSource } from "@/lib/search";
+import { WebSource } from "@/lib/search";
 import {
   calculateFleetDieselScope1,
   calculateUserProvidedVolumeFactor,
@@ -58,6 +58,8 @@ import {
   getSourceAccessSummary,
   retrieveResearchSources,
   searchResearchSources,
+  classifyResearchIntent,
+  isBroadTopicRequest,
 } from "@/lib/research-sources";
 
 export const runtime = "nodejs";
@@ -173,6 +175,12 @@ const UserMivesAssessmentExtractionSchema = z
 const FollowUpsSchema = z
   .object({
     followUps: z.array(z.string().trim().min(1)).length(3),
+  })
+  .strict();
+
+const TopicSuggestionsSchema = z
+  .object({
+    followUps: z.array(z.string().trim().min(1)).length(7),
   })
   .strict();
 
@@ -413,15 +421,17 @@ async function createStructuredFollowUps(
   client: OpenAI,
   model: string,
   userRequest: string,
-  answer: string
+  answer: string,
+  topicSuggestions = false
 ): Promise<string[]> {
   const response = await client.chat.completions.create({
     model,
     messages: [
       {
         role: "system",
-        content:
-          'Return JSON only with exactly one field: {"followUps":["question 1","question 2","question 3"]}. Write exactly three concise, relevant follow-up questions. Do not include an answer or any other fields.',
+        content: topicSuggestions
+          ? 'Return JSON only with exactly one field: {"followUps":["suggestion 1","suggestion 2","suggestion 3","suggestion 4","suggestion 5","suggestion 6","suggestion 7"]}. Write exactly seven short, contextual topic suggestions as tappable prompts, not questions. Include "Ask a specific question" as the last suggestion. For water management, cover conservation, industrial management, wastewater treatment and reuse, water footprint, agriculture, and water scarcity. For other topics, choose six relevant subtopics. Do not include an answer or other fields.'
+          : 'Return JSON only with exactly one field: {"followUps":["question 1","question 2","question 3"]}. Write exactly three concise, relevant follow-up questions. Do not include an answer or any other fields.',
       },
       {
         role: "user",
@@ -440,7 +450,7 @@ async function createStructuredFollowUps(
   }
   return parseValidatedModelJson(
     content,
-    FollowUpsSchema,
+    topicSuggestions ? TopicSuggestionsSchema : FollowUpsSchema,
     "Follow-up response"
   ).followUps;
 }
@@ -462,6 +472,41 @@ function createProviderClient(provider: Provider, apiKey: string): OpenAI {
   });
 }
 
+async function generateGeneralKnowledgeFallback(
+  provider: Provider,
+  apiKey: string,
+  model: string,
+  messages: ChatMessage[]
+): Promise<string> {
+  const client = createProviderClient(provider, apiKey);
+  const instructions = `${SUSTAINABILITY_SYSTEM_PROMPT}\n\nNo usable research evidence could be verified for this response. Do not cite or imply that sources were checked, and do not provide unsupported numerical sustainability values. The application adds a general-knowledge disclosure. For numerical footprint requests, explain that the value cannot be verified without suitable evidence and list the data or sources needed.`;
+  if (provider === "openai") {
+    const response = await client.responses.create({
+      model,
+      input: messages,
+      instructions,
+      stream: false,
+    });
+    const answer = response.output_text?.trim();
+    if (!answer) {
+      throw new Error("The provider returned no fallback answer.");
+    }
+    return answer;
+  }
+
+  const response = await client.chat.completions.create({
+    model,
+    messages: [{ role: "system", content: instructions }, ...messages],
+    temperature: 0.3,
+    stream: false,
+  });
+  const answer = response.choices[0]?.message?.content;
+  if (typeof answer !== "string" || !answer.trim()) {
+    throw new Error("The provider returned no fallback answer.");
+  }
+  return answer.trim();
+}
+
 async function classifyEmissionsRequest(
   client: OpenAI,
   model: string,
@@ -474,7 +519,7 @@ async function classifyEmissionsRequest(
       {
         role: "system",
         content:
-          'Classify the latest user request. Return JSON only with exactly: {"intent":"none|scope2-electricity|scope1-fleet|other-emissions-calculation","region":"India|European Union|other|unknown"}. Use scope2-electricity when the user asks to quantify emissions from electricity/grid power. Use scope1-fleet for vehicle-fuel emissions calculations. Use other-emissions-calculation for any other request to calculate or recalculate emissions. Otherwise use none. Infer India when a named place is in India, including a state or city. Do not extract numbers, select factors, perform calculations, or answer the user.',
+          'Classify the latest user request. Return JSON only with exactly: {"intent":"none|scope2-electricity|scope1-fleet|other-emissions-calculation","region":"India|European Union|other|unknown"}. Use scope2-electricity when the user asks to quantify greenhouse-gas emissions from electricity/grid power. Use scope1-fleet for vehicle-fuel emissions calculations. Use other-emissions-calculation only for explicit carbon/greenhouse-gas/pollutant emissions calculations. A water footprint or ecological footprint is not an emissions calculation unless the user explicitly asks for greenhouse-gas emissions. Otherwise use none. Infer India when a named place is in India, including a state or city. Do not extract numbers, select factors, perform calculations, or answer the user.',
       },
       {
         role: "user",
@@ -503,7 +548,7 @@ function fallbackEmissionsIntent(
   hasScope2State: boolean
 ): z.infer<typeof EmissionsIntentSchema> {
   const mentionsEmissions =
-    /\b(?:emissions?|carbon|greenhouse|GHG|CO2e?|footprint|pollutants?)\b/i.test(
+    /\b(?:emissions?|carbon|greenhouse|GHG|CO2e?|pollutants?|combustion)\b/i.test(
       text
     );
   if (
@@ -523,7 +568,7 @@ function fallbackEmissionsIntent(
     };
   }
   if (
-    /\b(?:emissions?|carbon|greenhouse|GHG|CO2e?|footprint|combustion|fuel|electricity|grid|pollutants?)\b/i.test(
+    /\b(?:emissions?|carbon|greenhouse|GHG|CO2e?|combustion|electricity|grid|pollutants?)\b/i.test(
       text
     )
   ) {
@@ -537,7 +582,7 @@ function fallbackEmissionsIntent(
 
 function looksLikeEmissionsCalculationRequest(text: string): boolean {
   const mentionsEmissions =
-    /\b(?:emissions?|carbon|greenhouse|GHG|CO2e?|footprint|pollutants?)\b/i.test(
+    /\b(?:emissions?|carbon|greenhouse|GHG|CO2e?|pollutants?|combustion)\b/i.test(
       text
     );
   const requestsQuantity =
@@ -625,6 +670,38 @@ function getCitedSources(answer: string, sources: WebSource[]): WebSource[] {
   }
 
   return sources.filter((source) => citedIds.includes(source.id));
+}
+
+function removeUnverifiedReferences(text: string): string {
+  return text.replace(/\s*\[\^?\d+\]/g, "").replace(/https?:\/\/\S+/gi, "");
+}
+
+function buildGeneralResearchQueries(text: string): string[] {
+  const locations = Array.from(
+    new Set(
+      text.match(
+        /\b(?:India|Singapore|China|Japan|Canada|Australia|Brazil|Kenya|United Kingdom|United States|European Union)\b/gi
+      )?.map((location) => location.toLowerCase()) ?? []
+    )
+  );
+  if (locations.length < 2) return [text];
+
+  const topic = text
+    .replace(
+      /\b(?:compare|comparison|practices?|between|and|versus|vs\.?|in|across)\b/gi,
+      " "
+    )
+    .replace(
+      /\b(?:India|Singapore|China|Japan|Canada|Australia|Brazil|Kenya|United Kingdom|United States|European Union)\b/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return [
+    text,
+    ...locations.map((location) => `${topic} ${location} government report dataset`),
+  ].slice(0, 3);
 }
 
 function parseWebUrl(rawUrl: string): URL | null {
@@ -816,6 +893,10 @@ export async function POST(req: NextRequest) {
       isMivesAssessmentRequest(lastUserMessage.content) ||
       mivesGeographyReply ||
       mivesTopicReply;
+    const researchIntent = classifyResearchIntent(lastUserMessage.content);
+    const performWebResearch =
+      enableWebResearch && researchIntent === "research";
+    const topicSuggestions = isBroadTopicRequest(lastUserMessage.content);
     const directVolumeFactorInput = parseUserProvidedVolumeFactor(
       lastUserMessage.content
     );
@@ -881,9 +962,16 @@ export async function POST(req: NextRequest) {
     const provider = selectedProvider.provider;
 
     let customInstructions = SUSTAINABILITY_SYSTEM_PROMPT;
-    if (!enableWebResearch) {
+    if (!performWebResearch) {
       customInstructions +=
-        "\n\nNo web research is being performed. Do not claim that sources were verified, and do not invent citations.";
+        "\n\nAnswer using general knowledge only. No web research was performed, so clearly label the answer as general knowledge when source verification matters. Do not claim that sources were checked or invent citations. For a broad topic without a specific question, provide a useful introductory explanation instead of failing or requiring research. Do not provide unverified numerical sustainability values.";
+    } else {
+      customInstructions +=
+        "\n\nThis request requires research. Ground claims and numerical values in the retrieved source text only. Cite only supplied source markers. State material assumptions and distinguish verified source data from your explanation. If evidence does not support a numerical answer, say what is missing; never estimate silently.";
+    }
+    if (topicSuggestions) {
+      customInstructions +=
+        "\n\nThis is a broad topic request. Keep the introduction concise (about 80-120 words) and let the selectable topic suggestions guide further exploration instead of writing a long report.";
     }
 
     const encoder = new TextEncoder();
@@ -892,6 +980,9 @@ export async function POST(req: NextRequest) {
         const sendEvent = (data: Record<string, unknown>) => {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
         };
+        if (enableWebResearch && !performWebResearch) {
+          sendEvent({ type: "research_skipped" });
+        }
         const emitClarification = (
           prompt: ClarificationPrompt,
           context: PendingClarification
@@ -901,14 +992,16 @@ export async function POST(req: NextRequest) {
         const emitStructuredFollowUps = async (
           client: OpenAI,
           model: string,
-          answer: string
+          answer: string,
+          asTopicSuggestions = false
         ) => {
           try {
             const followUps = await createStructuredFollowUps(
               client,
               model,
               lastUserMessage.content,
-              answer
+              answer,
+              asTopicSuggestions
             );
             sendEvent({ type: "follow_ups", followUps });
           } catch {
@@ -960,6 +1053,21 @@ export async function POST(req: NextRequest) {
                 provider
               );
             }
+          }
+          if (
+            !mivesRequest &&
+            ((emissionsIntent.intent === "other-emissions-calculation" &&
+              !looksLikeEmissionsCalculationRequest(lastUserMessage.content)) ||
+              (emissionsIntent.intent === "scope1-fleet" &&
+                !isFleetDieselScope1Request(lastUserMessage.content)) ||
+              (emissionsIntent.intent === "scope2-electricity" &&
+                !explicitScope2Request &&
+                !isScope2CalculationRequest(
+                  lastUserMessage.content,
+                  scope2State
+                )))
+          ) {
+            emissionsIntent = { intent: "none", region: "unknown" };
           }
           if (
             !mivesRequest &&
@@ -1787,39 +1895,84 @@ export async function POST(req: NextRequest) {
           }
 
           if (provider === "openrouter" || provider === "groq") {
-            const sources = enableWebResearch
-              ? await (async () => {
+            let sources: WebSource[] = [];
+            let researchFallback = false;
+            if (performWebResearch) {
+              sendEvent({
+                type: "research_status",
+                step: "searching",
+                label: "Searching research catalogs",
+                detail:
+                  "Checking Crossref, Europe PMC, OpenAlex, OpenAIRE, and DataCite.",
+                query: lastUserMessage.content.slice(0, 80),
+              });
+              try {
+                const searchResult = await searchResearchSources(
+                  buildGeneralResearchQueries(lastUserMessage.content),
+                  8,
+                  lastUserMessage.content
+                );
+                sendEvent({
+                  type: "research_status",
+                  step: "reading",
+                  label: "Accessing research sources",
+                  detail: `Found ${searchResult.sources.length} candidate records; checking accessible source text.`,
+                });
+                const retrievedSources = await retrieveResearchSources(
+                  searchResult.sources
+                );
+                for (const source of retrievedSources) {
                   sendEvent({
-                    type: "research_status",
-                    step: "searching",
-                    label: "Searching Crossref",
-                    detail: "Finding journal articles with accessible abstracts...",
-                    query: lastUserMessage.content.slice(0, 80),
+                    type: "research_source",
+                    source: {
+                      title: source.title,
+                      url: source.url,
+                      discoverySource:
+                        source.discoverySource || source.source,
+                      status: source.accessStatus || "failed",
+                      format: source.accessFormat,
+                      pageCount: source.pageCount,
+                      tableCount: source.tables?.length,
+                      note: getSourceAccessSummary(source),
+                    },
                   });
-                  const results = await searchScientificSources(
-                    lastUserMessage.content,
-                    4
-                  );
-                  sendEvent({
-                    type: "research_status",
-                    step: "reading",
-                    label: "Reading article abstracts",
-                    detail: `Retrieved ${results.length} journal article abstracts.`,
-                  });
-                  return results;
-                })()
-              : [];
+                }
+                sources = retrievedSources.filter(
+                  (source) =>
+                    Boolean(source.retrievedText?.trim()) &&
+                    source.accessStatus !== "restricted" &&
+                    source.accessStatus !== "metadata-only"
+                );
+              } catch {
+                console.warn(
+                  "Research catalogs unavailable; general-knowledge fallback will be used."
+                );
+              }
+              researchFallback = sources.length === 0;
+              if (researchFallback) {
+                sendEvent({
+                  type: "research_status",
+                  step: "preparing",
+                  label: "Research could not be verified",
+                  detail:
+                    "No usable source text was available; providing clearly labelled general knowledge instead.",
+                  isComplete: true,
+                });
+              }
+            }
 
-            const sourceContext =
-              sources.length > 0
-                ? `\n\nRETRIEVED JOURNAL ARTICLE ABSTRACTS:\n${sources
-                    .map(
-                      (source) =>
-                        `[${source.id}] ${source.title}\nJournal: ${source.source} (${source.year})\nDOI link: ${source.url}\nAbstract: ${source.snippet}`
-                    )
-                    .join("\n\n")}\n\nUse these abstracts as your research evidence. Cite only these sources with their matching numeric markers. Do not claim to have read the full articles. If they do not support a claim, say so.`
-                : "";
-            const providerInstructions = `${customInstructions}${sourceContext}`;
+            const sourceContext = sources.length
+              ? `\n\nRETRIEVED RESEARCH SOURCES (use only the text below as evidence; cite using the matching [id]):\n${sources
+                  .map(
+                    (source) =>
+                      `[${source.id}] ${source.title}\nPublisher/source: ${source.source} (${source.year})\nURL: ${source.url}\nAccess: ${getSourceAccessSummary(source)}\nRetrieved text:\n${source.retrievedText?.slice(0, 3500) || ""}`
+                  )
+                  .join("\n\n")}\n\nDo not claim to have read a full paper unless its access status says full-text. Abstract-only sources support only claims in the abstract. If retrieved text does not support a claim, omit it or say evidence is insufficient. For a comparison, inspect all supplied sources and look for evidence about each named geography or alternative. Do not describe a named geography or comparison alternative unless retrieved text contains evidence about it. If only one side of a comparison has evidence, summarize only that side and state the other side is unverified; do not fill gaps from memory or assumptions.`
+              : "";
+            const fallbackInstructions = researchFallback
+              ? "\n\nNo usable research evidence supports a verified answer. The application adds a general-knowledge disclosure, so do not add another disclosure heading. Do not cite anything or give unsupported numerical sustainability values. For a numerical question, explain that the value could not be verified and identify the evidence or inputs needed."
+              : "";
+            const providerInstructions = `${customInstructions}${sourceContext}${fallbackInstructions}`;
             const client = createProviderClient(provider, providerKey);
             const chatMessages: ChatCompletionMessageParam[] = [
               { role: "system", content: providerInstructions },
@@ -1837,39 +1990,56 @@ export async function POST(req: NextRequest) {
               const delta = chunk.choices[0]?.delta?.content;
               if (typeof delta !== "string" || !delta) continue;
               answer += delta;
-              if (!enableWebResearch) sendEvent({ type: "text_delta", delta });
+              if (!performWebResearch) {
+                sendEvent({ type: "text_delta", delta });
+              }
             }
 
-            if (enableWebResearch) {
+            if (performWebResearch && !researchFallback) {
               const citedSources = getCitedSources(answer, sources);
               sendEvent({
                 type: "research_status",
                 step: "analyzing",
-                label: "Sources cited in response",
-                detail: `The response cites ${citedSources.length} retrieved abstracts.`,
+                label: "Validating citations",
+                detail: `The response cites ${citedSources.length} retrieved sources.`,
+                isComplete: true,
               });
               for (const source of citedSources) {
                 sendEvent({ type: "citation", citation: source });
               }
               sendEvent({ type: "text_delta", delta: answer });
+            } else if (researchFallback) {
+              const generalAnswer = removeUnverifiedReferences(answer).trim();
+              sendEvent({
+                type: "text_delta",
+                delta:
+                  "**General knowledge (not web-verified):** I could not verify usable research evidence for this request, so any background information below is not a sourced research finding.\n\n",
+              });
+              sendEvent({ type: "text_delta", delta: generalAnswer });
+              answer = generalAnswer;
             }
 
-            await emitStructuredFollowUps(client, selectedProvider.model, answer);
+            await emitStructuredFollowUps(
+              client,
+              selectedProvider.model,
+              answer,
+              topicSuggestions
+            );
             sendEvent({ type: "done" });
             controller.close();
             return;
           }
 
           const client = createProviderClient(provider, providerKey);
-          const openAIInstructions = enableWebResearch
+          const openAIInstructions = performWebResearch
             ? `${customInstructions}\n\nUse the web search tool. Ground factual claims in sources actually opened or cited by that tool. Do not invent citation markers; the application will link returned source citations to the relevant text.`
             : customInstructions;
           const responseStream = await client.responses.create({
             model: selectedProvider.model,
             input: recentMessages,
             instructions: openAIInstructions,
-            tools: enableWebResearch ? [{ type: "web_search_preview" }] : undefined,
-            include: enableWebResearch
+            tools: performWebResearch ? [{ type: "web_search_preview" }] : undefined,
+            include: performWebResearch
               ? ["web_search_call.action.sources"]
               : undefined,
             stream: true,
@@ -1973,7 +2143,7 @@ export async function POST(req: NextRequest) {
               const delta = eventData.delta;
               if (typeof delta === "string") {
                 answer += delta;
-                if (!enableWebResearch) sendEvent({ type: "text_delta", delta });
+                if (!performWebResearch) sendEvent({ type: "text_delta", delta });
               }
             }
 
@@ -1989,7 +2159,7 @@ export async function POST(req: NextRequest) {
             throw new Error("The AI provider ended the response unexpectedly.");
           }
 
-          if (enableWebResearch) {
+          if (performWebResearch) {
             if (!webSearchCompleted) {
               throw new Error(
                 "Web research could not be verified: the web search did not complete."
@@ -2014,7 +2184,12 @@ export async function POST(req: NextRequest) {
             sendEvent({ type: "text_delta", delta: cited.answer });
           }
 
-          await emitStructuredFollowUps(client, selectedProvider.model, answer);
+          await emitStructuredFollowUps(
+            client,
+            selectedProvider.model,
+            answer,
+            topicSuggestions
+          );
           sendEvent({ type: "done" });
           controller.close();
         } catch (error) {
@@ -2039,14 +2214,68 @@ export async function POST(req: NextRequest) {
               })
             );
           }
+          if (
+            performWebResearch &&
+            !mivesRequest &&
+            !isEmissionsRequest &&
+            providerKey
+          ) {
+            try {
+              const fallbackAnswer = removeUnverifiedReferences(
+                await generateGeneralKnowledgeFallback(
+                  provider,
+                  providerKey,
+                  selectedProvider.model,
+                  recentMessages
+                )
+              ).trim();
+              sendEvent({
+                type: "research_status",
+                step: "preparing",
+                label: "Research could not be verified",
+                detail:
+                  "No verified citations will be shown; the response is general knowledge.",
+                isComplete: true,
+              });
+              sendEvent({
+                type: "text_delta",
+                delta:
+                  "**General knowledge (not web-verified):** I could not verify usable research evidence for this request. The background below is not a sourced research finding.\n\n",
+              });
+              sendEvent({ type: "text_delta", delta: fallbackAnswer });
+              const fallbackClient = createProviderClient(provider, providerKey);
+              await emitStructuredFollowUps(
+                fallbackClient,
+                selectedProvider.model,
+                fallbackAnswer,
+                topicSuggestions
+              );
+              sendEvent({ type: "done" });
+              controller.close();
+              return;
+            } catch {
+              console.error("Chat research fallback failed", provider);
+              sendEvent({
+                type: "error",
+                message:
+                  "I couldn't verify research sources or generate a general-knowledge fallback. Please retry.",
+              });
+              controller.close();
+              return;
+            }
+          }
+          const backendResearchFailure =
+            /^(?:Web research could not be verified|All research catalogs failed|Crossref|Europe PMC|OpenAlex|OpenAIRE|DataCite)/i.test(
+              rawMessage
+            );
           const message = mivesRequest
-            ? `${rawMessage}${/no assessment score|no score/i.test(rawMessage) ? "" : " No assessment score was produced."}`
+            ? backendResearchFailure
+              ? "I couldn't access verifiable research sources to complete this MIVES assessment. No assessment score was produced."
+              : `${rawMessage}${/no assessment score|no score/i.test(rawMessage) ? "" : " No assessment score was produced."}`
             : isEmissionsRequest
               ? "The emissions calculation could not be validated or completed. No result was produced; please check the inputs and try again."
-              : enableWebResearch
-                ? rawMessage.startsWith("Web research could not be verified")
-                  ? rawMessage
-                  : "Web research could not be verified because the AI or search provider failed. No answer was generated."
+              : performWebResearch
+                ? "I couldn't verify research sources and the AI provider could not complete the response. No research-based answer was generated."
                 : "The AI provider could not complete the response. Please retry.";
           console.error("Chat API streaming failed", provider);
           sendEvent({ type: "error", message });

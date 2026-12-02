@@ -474,6 +474,23 @@ export default function Home() {
           try {
             const data = JSON.parse(trimmed.slice(6));
 
+            if (data.type === "research_skipped") {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id !== convId
+                    ? c
+                    : {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, research: undefined }
+                            : m
+                        ),
+                      }
+                )
+              );
+            }
+
             // A. Research status updates
             if (data.type === "research_status") {
               setConversations((prev) =>
@@ -715,7 +732,7 @@ export default function Home() {
                 (question: unknown): question is string =>
                   typeof question === "string" && question.trim().length > 0
               );
-              if (followUps.length === 3) {
+              if (followUps.length >= 3 && followUps.length <= 7) {
                 setConversations((prev) =>
                   prev.map((c) =>
                     c.id !== convId

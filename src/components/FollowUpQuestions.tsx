@@ -21,7 +21,7 @@ export function FollowUpQuestions({
       <div className="flex items-center gap-1.5 mb-2.5">
         <Sparkles className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
         <span className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-          Explore Follow-Up Research
+          Explore Next
         </span>
       </div>
 

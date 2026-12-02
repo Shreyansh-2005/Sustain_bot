@@ -21,7 +21,10 @@ interface CatalogSearchResult {
 }
 
 const RESEARCH_STOP_WORDS = new Set([
+  "a",
+  "an",
   "across",
+  "and",
   "assessment",
   "assess",
   "boundaries",
@@ -40,14 +43,18 @@ const RESEARCH_STOP_WORDS = new Set([
   "from",
   "functional",
   "if",
+  "in",
   "indicator",
   "indicators",
   "into",
   "life",
   "lca",
+  "management",
   "mives",
   "numerical",
   "only",
+  "of",
+  "on",
   "real",
   "research",
   "score",
@@ -57,12 +64,25 @@ const RESEARCH_STOP_WORDS = new Set([
   "supports",
   "table",
   "tables",
+  "system",
+  "systems",
   "text",
   "the",
   "this",
   "unit",
   "units",
+  "to",
   "versus",
+  "footprint",
+  "footprints",
+  "kg",
+  "kilogram",
+  "kilograms",
+  "producing",
+  "production",
+  "produce",
+  "practice",
+  "practices",
   "with",
 ]);
 
@@ -75,6 +95,46 @@ const PRODUCT_TOPIC_TERMS = new Set([
   "recycl",
   "virgin",
 ]);
+
+const GEOGRAPHY_TOPIC_TERMS = new Set([
+  "india",
+  "singapore",
+  "global",
+  "europe",
+  "european",
+  "union",
+  "us",
+  "usa",
+  "united",
+  "states",
+]);
+
+export type ResearchIntent = "general-knowledge" | "research";
+
+export function classifyResearchIntent(query: string): ResearchIntent {
+  const text = query.trim();
+  if (!text) return "general-knowledge";
+
+  return /\b(?:compare|comparison|versus|vs\.?|rank|quantif(?:y|ication)|calculat(?:e|ion)|comput(?:e|ation)|measur(?:e|ement)|benchmark|research|evidence|citation|sources?|stud(?:y|ies)|dataset|statistics|latest|current|recent|regulation|standard|report|how much|what percentage|what proportion)\b/i.test(
+    text
+  )
+    ? "research"
+    : "general-knowledge";
+}
+
+export function isBroadTopicRequest(query: string): boolean {
+  const text = query.trim();
+  const words = text.match(/[a-z0-9-]+/gi) ?? [];
+  return (
+    words.length > 0 &&
+    words.length <= 4 &&
+    !/[?!.]/.test(text) &&
+    !/^(?:explain|what|how|why|tell|describe|calculate|compare|find|research)\b/i.test(
+      text
+    ) &&
+    classifyResearchIntent(text) === "general-knowledge"
+  );
+}
 
 function stemTopicWord(word: string): string {
   return word
@@ -100,12 +160,23 @@ export function researchTopicRelevanceScore(
   const searchableTerms = topicWords(
     `${source.title} ${source.source} ${source.snippet}`
   );
+  const coreTerms = Array.from(topicTerms).filter(
+    (term) => !GEOGRAPHY_TOPIC_TERMS.has(term)
+  );
   const matchingTerms = Array.from(topicTerms).filter((term) =>
     searchableTerms.has(term)
   );
+  const titleMatchesCoreTopic = coreTerms.some((term) => titleTerms.has(term));
+  const isProductComparison = Array.from(PRODUCT_TOPIC_TERMS).some((term) =>
+    topicTerms.has(term)
+  );
+  const minimumMatchingTerms =
+    isProductComparison || topicTerms.size >= 2 ? 2 : 1;
   if (
-    matchingTerms.length < 2 ||
-    !matchingTerms.some((term) => PRODUCT_TOPIC_TERMS.has(term))
+    matchingTerms.length < minimumMatchingTerms ||
+    (coreTerms.length > 0 && !titleMatchesCoreTopic) ||
+    (isProductComparison &&
+      !matchingTerms.some((term) => PRODUCT_TOPIC_TERMS.has(term)))
   ) {
     return 0;
   }
