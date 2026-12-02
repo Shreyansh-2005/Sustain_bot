@@ -56,7 +56,7 @@ export function Scope2Report({
             Choose an electricity factor
           </h3>
           <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
-            No factor is assumed. Choose a sourced row or provide your own value.
+            No factor is assumed. Choose a sourced row, provide your own factor, or type the plant&apos;s region and reporting year if you need another source checked.
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             {factorOptions.map((option) => {

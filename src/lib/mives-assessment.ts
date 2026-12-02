@@ -8,6 +8,60 @@ import {
 } from "./mives";
 import { ExtractedResearchTable, WebSource } from "./search";
 import { Citation, ResearchEvidenceEvent } from "../types/chat";
+import type { ClarificationPrompt, PendingClarification } from "../types/chat";
+
+export function createMivesGeographyClarification(
+  originalRequest: string
+): { prompt: ClarificationPrompt; context: PendingClarification } {
+  return {
+    prompt: {
+      question: "Which region should the research focus on?",
+      options: [
+        { label: "India", value: "India" },
+        { label: "Global average", value: "Global average" },
+        { label: "Other location", value: "Other location" },
+      ],
+    },
+    context: {
+      kind: "mives-geography",
+      originalRequest,
+    },
+  };
+}
+
+export function createMivesTopicClarification(
+  originalRequest: string,
+  selectedOption?: "alternatives" | "single-baseline" | "other"
+): { prompt: ClarificationPrompt; context: PendingClarification } {
+  const question = selectedOption
+    ? selectedOption === "alternatives"
+      ? "Which two alternatives should I compare?"
+      : selectedOption === "single-baseline"
+        ? "Which product should I assess, and what baseline should I compare it with?"
+        : "What should I assess or compare?"
+    : "What should I assess or compare?";
+
+  return {
+    prompt: {
+      question,
+      options: selectedOption
+        ? []
+        : [
+            { label: "I'll name two alternatives", value: "alternatives" },
+            {
+              label: "Assess one product against a baseline",
+              value: "single-baseline",
+            },
+            { label: "Other", value: "other" },
+          ],
+    },
+    context: {
+      kind: "mives-topic",
+      originalRequest,
+      ...(selectedOption ? { selectedOption } : {}),
+    },
+  };
+}
 
 interface ProposedIndicator {
   id: string;

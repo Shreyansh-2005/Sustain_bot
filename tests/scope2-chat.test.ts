@@ -4,19 +4,64 @@ import gwpTable from "../src/data/gwp-factors.v1.json";
 import {
   buildScope2FactorState,
   calculateScope2ChatState,
+  createScope2ConsumptionClarification,
   extractElectricity,
   extractRegion,
   extractReportingYear,
   extractUserGridFactor,
   findNamedGridFactor,
   getScope2FactorOptions,
+  getScope2ClarificationChoice,
   GRID_FACTORS,
   isScope2CalculationRequest,
   makeInitialScope2State,
   normalizeElectricityToMWh,
+  parseBareScope2Electricity,
   resolveGridFactor,
   validateNumericProvenance,
 } from "../src/lib/scope2-chat";
+
+test("missing Scope 2 consumption offers contextual, resumable input choices", () => {
+  const originalRequest = "Calculate my factory's Scope 2 emissions in Gujarat.";
+  const initial = createScope2ConsumptionClarification(originalRequest);
+  assert.match(initial.prompt.question, /electricity consumption/i);
+  assert.deepEqual(
+    initial.prompt.options.map((option) => option.label),
+    [
+      "Annual electricity consumption (kWh)",
+      "Monthly bills (I'll provide their combined kWh total)",
+      "Combined total from electricity bills",
+      "Other",
+    ]
+  );
+  assert.equal(initial.context.kind, "scope2-electricity");
+
+  const choice = getScope2ClarificationChoice(
+    "I'll provide annual electricity consumption in kWh."
+  );
+  assert.equal(choice, "annual-kwh");
+  const next = createScope2ConsumptionClarification(
+    originalRequest,
+    choice
+  );
+  assert.match(next.prompt.question, /annual electricity consumption/i);
+  assert.equal(next.context.kind, "scope2-electricity");
+  assert.deepEqual(parseBareScope2Electricity("250,000"), {
+    value: 250_000,
+    unit: "kWh",
+  });
+  assert.equal(parseBareScope2Electricity("250,000 MWh"), undefined);
+
+  const monthlyChoice = getScope2ClarificationChoice(
+    "I'll provide the combined total from my monthly electricity bills in kWh."
+  );
+  assert.equal(monthlyChoice, "monthly-kwh");
+  assert.match(
+    createScope2ConsumptionClarification(originalRequest, monthlyChoice).prompt
+      .question,
+    /combined consumption across the reporting period/i
+  );
+});
 
 test("India FY2025-26 suggests the sourced CEA factor and calculates 168.75 tCO2", () => {
   const prompt = "Calculate Scope 2 emissions for 250,000 kWh in Maharashtra, FY 2025-26";

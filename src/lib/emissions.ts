@@ -335,6 +335,77 @@ export interface FleetDieselScope1Calculation {
   annualEmissionsTonnesCO2e: number;
 }
 
+export interface UserProvidedVolumeFactorInput {
+  quantityLitres: number;
+  factorValue: number;
+  factorMassUnit: "g" | "kg" | "t";
+  gasUnit: "CO2" | "CO2e";
+  activity: string;
+}
+
+export interface UserProvidedVolumeFactorCalculation {
+  emissionsKg: number;
+  emissionsTonnes: number;
+  emissionsUnit: "CO2" | "CO2e";
+}
+
+export function parseUserProvidedVolumeFactor(
+  text: string
+): UserProvidedVolumeFactorInput | undefined {
+  const normalized = text.replace(/₂/g, "2");
+  const quantityMatch = normalized.match(
+    /\b(\d[\d,]*(?:\.\d+)?)\s*(?:litres?|liters?|L)\b/i
+  );
+  const factorMatch = normalized.match(
+    /\b(\d[\d,]*(?:\.\d+)?)\s*(g|kg|t|tonnes?)\s*(CO2e?)\s*(?:\/|per)\s*(litres?|liters?|L)\b/i
+  );
+  if (!quantityMatch || !factorMatch) return undefined;
+
+  const quantityLitres = Number(quantityMatch[1].replace(/,/g, ""));
+  const factorValue = Number(factorMatch[1].replace(/,/g, ""));
+  if (
+    !Number.isFinite(quantityLitres) ||
+    quantityLitres <= 0 ||
+    !Number.isFinite(factorValue) ||
+    factorValue <= 0
+  ) {
+    return undefined;
+  }
+
+  const activityMatch = normalized.match(
+    /\b(diesel|petrol|gasoline|fuel oil|kerosene|natural gas)\b/i
+  );
+  const rawMassUnit = factorMatch[2].toLowerCase();
+  return {
+    quantityLitres,
+    factorValue,
+    factorMassUnit: rawMassUnit.startsWith("t") ? "t" : rawMassUnit === "g" ? "g" : "kg",
+    gasUnit: factorMatch[3].toUpperCase() === "CO2E" ? "CO2e" : "CO2",
+    activity: activityMatch
+      ? `${activityMatch[1]} combustion`
+      : "fuel combustion",
+  };
+}
+
+export function calculateUserProvidedVolumeFactor(
+  input: UserProvidedVolumeFactorInput
+): UserProvidedVolumeFactorCalculation {
+  assertFinitePositive(input.quantityLitres, "Fuel quantity");
+  assertFinitePositive(input.factorValue, "Emission factor");
+  const factorKg =
+    input.factorMassUnit === "g"
+      ? input.factorValue / 1000
+      : input.factorMassUnit === "t"
+        ? input.factorValue * 1000
+        : input.factorValue;
+  const emissionsKg = input.quantityLitres * factorKg;
+  return {
+    emissionsKg,
+    emissionsTonnes: emissionsKg / 1000,
+    emissionsUnit: input.gasUnit,
+  };
+}
+
 export function calculateFleetDieselScope1(
   input: FleetDieselScope1Input
 ): FleetDieselScope1Calculation {

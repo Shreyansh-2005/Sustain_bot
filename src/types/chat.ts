@@ -58,6 +58,32 @@ export interface ResearchEvidenceEvent {
   excerpt: string;
 }
 
+export interface ClarificationOption {
+  label: string;
+  value: string;
+}
+
+export interface ClarificationPrompt {
+  question: string;
+  options: ClarificationOption[];
+}
+
+export type PendingClarification =
+  | {
+      kind: "scope2-electricity";
+      originalRequest: string;
+      selectedOption?: "annual-kwh" | "monthly-kwh" | "bill" | "other";
+    }
+  | {
+      kind: "mives-geography";
+      originalRequest: string;
+    }
+  | {
+      kind: "mives-topic";
+      originalRequest: string;
+      selectedOption?: "alternatives" | "single-baseline" | "other";
+    };
+
 export interface UploadedFile {
   id: string;
   name: string;
@@ -124,6 +150,7 @@ export interface Message {
   citations?: Citation[];
   followUps?: string[];
   followUpError?: string;
+  clarification?: ClarificationPrompt;
   scope2State?: Scope2ConversationState;
   scope2FactorOptions?: Scope2FactorOption[];
   isStreaming?: boolean;
@@ -138,6 +165,7 @@ export interface Conversation {
   category?: "Mobility" | "Materials" | "Energy" | "LCA" | "General";
   messages: Message[];
   scope2State?: Scope2ConversationState;
+  pendingClarification?: PendingClarification;
 }
 
 export interface UserSettings {

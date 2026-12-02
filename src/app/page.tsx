@@ -13,6 +13,8 @@ import {
   Scope2FactorOption,
   ResearchEvidenceEvent,
   ResearchSourceEvent,
+  ClarificationPrompt,
+  PendingClarification,
 } from "@/types/chat";
 import { Sidebar } from "@/components/Sidebar";
 import { WelcomeScreen } from "@/components/WelcomeScreen";
@@ -268,6 +270,7 @@ export default function Home() {
     if (isStreaming) {
       handleStopStreaming();
     }
+    const clarificationContext = activeConversation?.pendingClarification;
 
     const timeStr = new Date().toLocaleTimeString([], {
       hour: "2-digit",
@@ -305,14 +308,19 @@ export default function Home() {
           ? {
               ...c,
               ...(scope2State ? { scope2State } : {}),
-              messages: regenerateLastResponse
+              pendingClarification: undefined,
+              messages: (regenerateLastResponse
                 ? c.messages.slice(
                     0,
                     c.messages[c.messages.length - 1]?.role === "assistant"
                       ? -1
                       : c.messages.length
                   )
-                : [...c.messages, userMessage],
+                : [...c.messages, userMessage]).map((message) =>
+                message.clarification
+                  ? { ...message, clarification: undefined }
+                  : message
+              ),
               updatedAt: new Date().toISOString(),
             }
           : c
@@ -409,6 +417,7 @@ export default function Home() {
           enableWebResearch,
           scope2State: targetConv?.scope2State,
           scope2Action,
+          clarificationContext,
         }),
       });
 
@@ -586,6 +595,31 @@ export default function Home() {
                                   ],
                                 },
                               }
+                        ),
+                      }
+                )
+              );
+            }
+
+            if (
+              data.type === "clarification" &&
+              data.prompt &&
+              typeof data.prompt.question === "string" &&
+              Array.isArray(data.prompt.options)
+            ) {
+              const prompt = data.prompt as ClarificationPrompt;
+              const context = data.context as PendingClarification;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id !== convId
+                    ? c
+                    : {
+                        ...c,
+                        pendingClarification: context,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, clarification: prompt }
+                            : m
                         ),
                       }
                 )
@@ -1052,6 +1086,9 @@ export default function Home() {
                   <MessageItem
                     key={msg.id}
                     message={msg}
+                    onClarificationSelect={(value) =>
+                      handleSendMessage(value, [], settings.enableDeepResearch)
+                    }
                     onFollowUpSelect={(q) =>
                       handleSendMessage(q, [], settings.enableDeepResearch)
                     }

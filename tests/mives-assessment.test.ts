@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildMivesAssessment,
+  createMivesGeographyClarification,
+  createMivesTopicClarification,
   parseMivesSearchPlan,
   isMivesAssessmentRequest,
 } from "../src/lib/mives-assessment";
@@ -116,6 +118,30 @@ test("the requested recycled-plastic packaging scenario enters MIVES mode", () =
   assert.equal(isMivesAssessmentRequest(packagingRequest), true);
   assert.equal(isMivesAssessmentRequest("Explain what MIVES means."), true);
   assert.equal(isMivesAssessmentRequest("How does plastic recycling work?"), false);
+});
+
+test("a research MIVES clarification offers region choices and retains the original request", () => {
+  const request =
+    "Compare recycled plastic with virgin plastic packaging using a MIVES assessment.";
+  const clarification = createMivesGeographyClarification(request);
+  assert.deepEqual(
+    clarification.prompt.options.map((option) => option.label),
+    ["India", "Global average", "Other location"]
+  );
+  assert.equal(clarification.context.kind, "mives-geography");
+  assert.equal(clarification.context.originalRequest, request);
+});
+
+test("a MIVES request without comparison subjects asks for the missing assessment topic", () => {
+  const request = "Run a MIVES sustainability assessment.";
+  const clarification = createMivesTopicClarification(request);
+  assert.match(clarification.prompt.question, /assess or compare/i);
+  assert.deepEqual(
+    clarification.prompt.options.map((option) => option.value),
+    ["alternatives", "single-baseline", "other"]
+  );
+  assert.equal(clarification.context.kind, "mives-topic");
+  assert.equal(clarification.context.originalRequest, request);
 });
 
 test("search plans are bounded and contain explicit queries and indicators", () => {

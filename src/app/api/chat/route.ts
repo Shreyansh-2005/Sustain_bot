@@ -7,26 +7,37 @@ import type {
   Scope2Action,
   Scope2ConversationState,
   Scope2Factor,
+  PendingClarification,
+  ClarificationPrompt,
 } from "@/types/chat";
 import { searchScientificSources, WebSource } from "@/lib/search";
-import { calculateFleetDieselScope1 } from "@/lib/emissions";
+import {
+  calculateFleetDieselScope1,
+  calculateUserProvidedVolumeFactor,
+  parseUserProvidedVolumeFactor,
+} from "@/lib/emissions";
 import {
   buildScope2FactorState,
   calculateScope2ChatState,
+  createScope2ConsumptionClarification,
   extractElectricity,
   extractRegion,
   extractReportingYear,
   extractUserGridFactor,
   findGridFactorById,
+  getScope2ClarificationChoice,
   getScope2FactorOptions,
   isScope2CalculationRequest,
   makeInitialScope2State,
   normalizeElectricityToMWh,
+  parseBareScope2Electricity,
   resolveGridFactor,
   validateNumericProvenance,
 } from "@/lib/scope2-chat";
 import {
   buildMivesAssessment,
+  createMivesGeographyClarification,
+  createMivesTopicClarification,
   createMivesSearchPlanPrompt,
   createMivesResearchPrompt,
   isMivesAssessmentRequest,
@@ -59,7 +70,9 @@ Core mandate:
 3. Consider regional electricity carbon intensity, supply-chain geography, and local waste infrastructure where relevant.
 4. Use clear Markdown and concise comparative tables where useful.
 5. Never calculate emissions or provide numerical emissions results in free-form text. The server handles supported calculations with validated inputs and sourced factors; otherwise ask for the missing information.
-6. Do not include follow-up questions or a follow_ups block in the answer; suggestions are generated separately.`;
+6. First extract and use all facts the user already supplied. Do not ask for those facts again. Ask a clarification only when missing information materially changes the answer; do not require geography or reporting periods for simple arithmetic when they are irrelevant.
+7. For broad sustainability questions, proceed with a reasonable, clearly stated scope or assumption instead of turning the response into a questionnaire. If a necessary detail is missing, ask one concise, contextual question and offer relevant choices where available.
+8. Do not include follow-up questions or a follow_ups block in the answer; suggestions are generated separately.`;
 
 type Provider = "openrouter" | "groq" | "openai";
 type ChatMessage = { role: "user" | "assistant"; content: string };
@@ -69,6 +82,7 @@ interface ChatRequestBody {
   enableWebResearch?: boolean;
   scope2State?: Scope2ConversationState;
   scope2Action?: Scope2Action;
+  clarificationContext?: PendingClarification;
 }
 
 interface OpenAIWebAnnotation {
@@ -244,12 +258,101 @@ const Scope2ActionSchema = z.discriminatedUnion("type", [
     .strict(),
 ]);
 
+const ClarificationContextSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("scope2-electricity"),
+      originalRequest: z.string().trim().min(1).max(8000),
+      selectedOption: z
+        .enum(["annual-kwh", "monthly-kwh", "bill", "other"])
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("mives-geography"),
+      originalRequest: z.string().trim().min(1).max(8000),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("mives-topic"),
+      originalRequest: z.string().trim().min(1).max(8000),
+      selectedOption: z.enum(["alternatives", "single-baseline", "other"]).optional(),
+    })
+    .strict(),
+]);
+
+function isMivesAssessmentTask(text: string): boolean {
+  return (
+    (/\bmives\b/i.test(text) ||
+      /\bsustainability\s+(?:score|assessment|ranking)\b/i.test(text)) &&
+    /\b(?:assess(?:ment)?|score|rank(?:ing)?|compar(?:e|ison)|evaluat(?:e|ion))\b/i.test(
+      text
+    )
+  );
+}
+
+function hasMivesComparison(text: string): boolean {
+  return (
+    /\b(?:versus|vs\.?|compared\s+(?:to|with)|between|instead\s+of|against)\b/i.test(
+      text
+    ) ||
+    /\bcompare\b.{0,120}\b(?:with|and)\b/i.test(text) ||
+    /\bassessment subject or comparison\s*:/i.test(text)
+  );
+}
+
+function getMivesTopicChoice(
+  text: string
+): "alternatives" | "single-baseline" | "other" | undefined {
+  const choice = text.trim().toLowerCase();
+  return choice === "alternatives" ||
+    choice === "single-baseline" ||
+    choice === "other"
+    ? choice
+    : undefined;
+}
+
+function hasMivesGeography(text: string): boolean {
+  return (
+    /\b(?:india|global(?:\s+average)?|worldwide|european union|eu|united states|usa|us|china|united kingdom|uk|canada|australia|japan|brazil|south africa|southeast asia|asia|africa)\b/i.test(
+      text
+    ) ||
+    /\bgeography\s*:\s*[a-z][\w -]*/i.test(text) ||
+    /\b(?:in|for|across|within)\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\b/.test(
+      text
+    )
+  );
+}
+
+function isMivesGeographyReply(text: string): boolean {
+  return (
+    /^(?:india|global(?:\s+average)?|worldwide|european union|eu|united states|usa|us|china|united kingdom|uk|canada|australia|japan|brazil|south africa|other(?:\s+location)?)(?:\s+.*)?$/i.test(
+      text.trim()
+    ) ||
+    (text.trim().length <= 50 &&
+      /^[A-Za-z][A-Za-z-]*(?:\s+[A-Za-z][A-Za-z-]*){0,2}$/.test(
+        text.trim()
+      ))
+  );
+}
+
 function isFleetDieselScope1Request(query: string): boolean {
   return (
     /\b(?:diesel|fuel)\b/i.test(query) &&
     /\bvehicles?\b/i.test(query) &&
     /\b(?:scope\s*1|emissions?)\b/i.test(query) &&
     /\b(?:calculate|compute|work out|how much)\b/i.test(query)
+  );
+}
+
+function isExplicitScope2CalculationRequest(text: string): boolean {
+  return (
+    /\bscope\s*2\b/i.test(text) &&
+    /\b(?:emissions?|calculate|compute|quantify|recalculate|how much)\b/i.test(
+      text
+    )
   );
 }
 
@@ -601,6 +704,7 @@ export async function POST(req: NextRequest) {
       enableWebResearch = true,
       scope2State: rawScope2State,
       scope2Action: rawScope2Action,
+      clarificationContext: rawClarificationContext,
     } = body;
 
     if (
@@ -664,6 +768,23 @@ export async function POST(req: NextRequest) {
       );
     }
     const scope2Action = parsedScope2Action?.data;
+    const parsedClarificationContext =
+      rawClarificationContext === undefined
+        ? undefined
+        : ClarificationContextSchema.safeParse(rawClarificationContext);
+    if (
+      parsedClarificationContext &&
+      !parsedClarificationContext.success
+    ) {
+      return NextResponse.json(
+        {
+          error: "INVALID_CLARIFICATION_CONTEXT",
+          message: "The pending clarification context is invalid.",
+        },
+        { status: 400 }
+      );
+    }
+    const clarificationContext = parsedClarificationContext?.data;
 
     const recentMessages = messages.slice(-14).map((message) => ({
       role: message.role,
@@ -676,7 +797,43 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
-    const mivesRequest = isMivesAssessmentRequest(lastUserMessage.content);
+    const mivesGeographyReply =
+      clarificationContext?.kind === "mives-geography" &&
+      isMivesGeographyReply(lastUserMessage.content);
+    const mivesTopicReply =
+      clarificationContext?.kind === "mives-topic" &&
+      (Boolean(getMivesTopicChoice(lastUserMessage.content)) ||
+        (lastUserMessage.content.trim().length <= 180 &&
+          !lastUserMessage.content.includes("?")));
+    const mivesPrompt =
+      mivesTopicReply && clarificationContext?.kind === "mives-topic"
+        ? `${clarificationContext.originalRequest}\nAssessment subject or comparison: ${lastUserMessage.content}`
+        : mivesGeographyReply &&
+            clarificationContext?.kind === "mives-geography"
+          ? `${clarificationContext.originalRequest}\nGeography: ${lastUserMessage.content}`
+          : lastUserMessage.content;
+    const mivesRequest =
+      isMivesAssessmentRequest(lastUserMessage.content) ||
+      mivesGeographyReply ||
+      mivesTopicReply;
+    const directVolumeFactorInput = parseUserProvidedVolumeFactor(
+      lastUserMessage.content
+    );
+    const directVolumeFactorRequest =
+      Boolean(directVolumeFactorInput) &&
+      looksLikeEmissionsCalculationRequest(lastUserMessage.content) &&
+      !/\b(?:scope\s*2|electricity|grid|vehicles?)\b/i.test(
+        lastUserMessage.content
+      );
+    const pendingScope2Continuation =
+      clarificationContext?.kind === "scope2-electricity" &&
+      (Boolean(extractElectricity(lastUserMessage.content)) ||
+        Boolean(getScope2ClarificationChoice(lastUserMessage.content)) ||
+        (Boolean(clarificationContext.selectedOption) &&
+          Boolean(parseBareScope2Electricity(lastUserMessage.content))));
+    const explicitScope2Request = isExplicitScope2CalculationRequest(
+      lastUserMessage.content
+    );
     const userMivesValueFunction = parseUserMivesValueFunction(
       lastUserMessage.content
     );
@@ -735,6 +892,12 @@ export async function POST(req: NextRequest) {
         const sendEvent = (data: Record<string, unknown>) => {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
         };
+        const emitClarification = (
+          prompt: ClarificationPrompt,
+          context: PendingClarification
+        ) => {
+          sendEvent({ type: "clarification", prompt, context });
+        };
         const emitStructuredFollowUps = async (
           client: OpenAI,
           model: string,
@@ -768,6 +931,16 @@ export async function POST(req: NextRequest) {
           let intentSource: "model" | "safe-fallback" = "model";
           if (mivesRequest) {
             emissionsIntent = { intent: "none", region: "unknown" };
+          } else if (directVolumeFactorRequest) {
+            emissionsIntent = {
+              intent: "other-emissions-calculation",
+              region: "unknown",
+            };
+          } else if (explicitScope2Request || pendingScope2Continuation) {
+            emissionsIntent = {
+              intent: "scope2-electricity",
+              region: "unknown",
+            };
           } else {
             try {
               emissionsIntent = await classifyEmissionsRequest(
@@ -807,6 +980,7 @@ export async function POST(req: NextRequest) {
           }
           const scope2CalculationRequest =
             emissionsIntent.intent === "scope2-electricity" ||
+            pendingScope2Continuation ||
             (!mivesRequest &&
               isScope2CalculationRequest(
                 lastUserMessage.content,
@@ -836,23 +1010,98 @@ export async function POST(req: NextRequest) {
             );
           };
 
+          const volumeFactorInput = directVolumeFactorInput;
+          if (
+            volumeFactorInput &&
+            isEmissionsRequest &&
+            !scope2CalculationRequest &&
+            !fleetCalculationRequest &&
+            !/\bvehicles?\b/i.test(lastUserMessage.content)
+          ) {
+            const calculation = calculateUserProvidedVolumeFactor(
+              volumeFactorInput
+            );
+            const massUnit = volumeFactorInput.factorMassUnit;
+            const resultUnit =
+              calculation.emissionsUnit === "CO2e" ? "CO₂e" : "CO₂";
+            const factorLabel = `${formatNumber(volumeFactorInput.factorValue, 6)} ${massUnit} ${resultUnit}/litre`;
+            const answer = [
+              "## Scope 1 fuel emissions",
+              "",
+              `- Activity: ${volumeFactorInput.activity} (user-provided)`,
+              `- Fuel quantity: ${formatNumber(volumeFactorInput.quantityLitres, 6)} litres (user-provided)`,
+              `- Emission factor: ${factorLabel} (user-provided)`,
+              `- Calculation: ${formatNumber(volumeFactorInput.quantityLitres, 6)} litres x ${factorLabel} = **${formatNumber(calculation.emissionsKg, 6)} kg ${resultUnit}**`,
+              `- Tonnes: **${formatNumber(calculation.emissionsTonnes, 6)} tonnes ${resultUnit}** (calculated)`,
+            ].join("\n");
+            const validation = validateNumericProvenance(answer, [
+              ...recentMessages.map((message) => message.content),
+              `${calculation.emissionsKg} ${calculation.emissionsTonnes}`,
+            ]);
+            traceEmissions({
+              branch: validation.valid
+                ? "scope1-user-factor-deterministic"
+                : "scope1-user-factor-provenance-block",
+              extractedInputs: volumeFactorInput,
+              resolverResult: { status: "user-provided-factor" },
+              validation,
+            });
+            sendEvent({
+              type: "text_delta",
+              delta: validation.valid
+                ? answer
+                : "I could not validate the calculation against the activity and factor you provided, so I did not produce a result. Please restate the quantity and factor with their units.",
+            });
+            sendEvent({ type: "done" });
+            controller.close();
+            return;
+          }
+
           if (scope2CalculationRequest) {
             const text = lastUserMessage.content;
             const extractedElectricity = extractElectricity(text);
-            const electricity = extractedElectricity ?? scope2State?.electricity;
+            const bareQuantity =
+              clarificationContext?.kind === "scope2-electricity" &&
+              clarificationContext.selectedOption !== undefined &&
+              clarificationContext.selectedOption !== "other"
+                ? parseBareScope2Electricity(text)
+                : undefined;
+            const electricity =
+              extractedElectricity ??
+              bareQuantity ??
+              scope2State?.electricity;
             if (!electricity) {
+              const selectedOption =
+                getScope2ClarificationChoice(text) ||
+                (clarificationContext?.kind === "scope2-electricity"
+                  ? clarificationContext.selectedOption
+                  : undefined);
+              const { prompt: clarificationPrompt, context: nextContext } =
+                createScope2ConsumptionClarification(
+                  clarificationContext?.kind === "scope2-electricity"
+                    ? clarificationContext.originalRequest
+                    : text,
+                  selectedOption
+                );
               traceEmissions({
                 branch: "scope2-missing-electricity",
                 extractedInputs: {
                   electricity: undefined,
-                  region: extractRegion(text, emissionsIntent.region),
-                  reportingYear: extractReportingYear(text),
+                  region:
+                    extractRegion(text, emissionsIntent.region) ||
+                    extractRegion(nextContext.originalRequest),
+                  reportingYear:
+                    extractReportingYear(text) ||
+                    extractReportingYear(nextContext.originalRequest),
                 },
                 resolverResult: { status: "not-run" },
               });
+              emitClarification(clarificationPrompt, nextContext);
               sendEvent({
                 type: "text_delta",
-                delta: "Please provide the electricity use and unit (kWh, MWh, GWh, TWh, or GJ) before calculating Scope 2 emissions.",
+                delta: selectedOption
+                  ? "Sure. I’ll continue the same calculation once you share the amount."
+                  : "I can calculate this as soon as I have the electricity use.",
               });
               sendEvent({ type: "done" });
               controller.close();
@@ -860,9 +1109,17 @@ export async function POST(req: NextRequest) {
             }
 
             const region =
-              scope2State?.region || extractRegion(text, emissionsIntent.region);
+              scope2State?.region ||
+              extractRegion(text, emissionsIntent.region) ||
+              (clarificationContext?.kind === "scope2-electricity"
+                ? extractRegion(clarificationContext.originalRequest)
+                : undefined);
             const reportingYear =
-              extractReportingYear(text) || scope2State?.reportingYear;
+              extractReportingYear(text) ||
+              scope2State?.reportingYear ||
+              (clarificationContext?.kind === "scope2-electricity"
+                ? extractReportingYear(clarificationContext.originalRequest)
+                : undefined);
             const baseState: Scope2ConversationState = scope2State
               ? {
                   ...scope2State,
@@ -879,7 +1136,9 @@ export async function POST(req: NextRequest) {
             const availableOptions = getScope2FactorOptions(
               baseState.region,
               baseState.reportingYear,
-              /\bBRSR\b/i.test(text)
+              /\bBRSR\b/i.test(
+                `${text} ${clarificationContext?.kind === "scope2-electricity" ? clarificationContext.originalRequest : ""}`
+              )
             );
             const sourcedOptions = availableOptions.filter(
               (option): option is Scope2Factor => "value" in option
@@ -1139,6 +1398,102 @@ export async function POST(req: NextRequest) {
               return;
             }
 
+            const selectedMivesTopicChoice =
+              clarificationContext?.kind === "mives-topic"
+                ? getMivesTopicChoice(lastUserMessage.content)
+                : undefined;
+            if (
+              clarificationContext?.kind === "mives-topic" &&
+              selectedMivesTopicChoice
+            ) {
+              const clarification = createMivesTopicClarification(
+                clarificationContext.originalRequest,
+                selectedMivesTopicChoice
+              );
+              emitClarification(
+                clarification.prompt,
+                clarification.context
+              );
+              sendEvent({
+                type: "text_delta",
+                delta: "I’ll use that to continue the existing assessment.",
+              });
+              sendEvent({ type: "done" });
+              controller.close();
+              return;
+            }
+
+            const choseOtherMivesLocation =
+              clarificationContext?.kind === "mives-geography" &&
+              /^other(?:\s+location)?$/i.test(lastUserMessage.content.trim());
+            if (choseOtherMivesLocation) {
+              const prompt: ClarificationPrompt = {
+                question: "Which country or region should I use?",
+                options: [
+                  {
+                    label: "Global average",
+                    value: "Global average",
+                  },
+                  {
+                    label: "Other",
+                    value: "Other",
+                  },
+                ],
+              };
+              emitClarification(prompt, clarificationContext);
+              sendEvent({
+                type: "text_delta",
+                delta: "I’ll use your location to continue the existing assessment.",
+              });
+              sendEvent({ type: "done" });
+              controller.close();
+              return;
+            }
+
+            if (
+              enableWebResearch &&
+              isMivesAssessmentTask(mivesPrompt) &&
+              !hasMivesComparison(mivesPrompt)
+            ) {
+              const clarification = createMivesTopicClarification(
+                mivesPrompt.slice(0, 8000)
+              );
+              emitClarification(
+                clarification.prompt,
+                clarification.context
+              );
+              sendEvent({
+                type: "text_delta",
+                delta:
+                  "I need the product or alternatives to assess before searching for evidence.",
+              });
+              sendEvent({ type: "done" });
+              controller.close();
+              return;
+            }
+
+            if (
+              enableWebResearch &&
+              isMivesAssessmentTask(mivesPrompt) &&
+              !hasMivesGeography(mivesPrompt)
+            ) {
+              const clarification = createMivesGeographyClarification(
+                mivesPrompt.slice(0, 8000)
+              );
+              emitClarification(
+                clarification.prompt,
+                clarification.context
+              );
+              sendEvent({
+                type: "text_delta",
+                delta:
+                  "Geography can materially affect the available lifecycle data and comparisons.",
+              });
+              sendEvent({ type: "done" });
+              controller.close();
+              return;
+            }
+
             if (!enableWebResearch) {
               throw new Error(
                 "MIVES assessment requires web research. Enable research and retry; no score was produced."
@@ -1164,7 +1519,7 @@ export async function POST(req: NextRequest) {
                 },
                 {
                   role: "user",
-                  content: createMivesSearchPlanPrompt(lastUserMessage.content),
+                  content: createMivesSearchPlanPrompt(mivesPrompt),
                 },
               ],
               temperature: 0,
@@ -1175,7 +1530,7 @@ export async function POST(req: NextRequest) {
               throw new Error("The research model returned no search plan.");
             }
             const plan = parseMivesSearchPlan(planText);
-            const queries = createMivesSearchQueries(lastUserMessage.content, plan);
+            const queries = createMivesSearchQueries(mivesPrompt, plan);
 
             for (const query of queries) {
               sendEvent({
@@ -1270,7 +1625,7 @@ export async function POST(req: NextRequest) {
                 {
                   role: "user",
                   content: createMivesResearchPrompt(
-                    lastUserMessage.content,
+                    mivesPrompt,
                     sources
                   ),
                 },

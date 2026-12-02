@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { Message, Scope2Action } from "@/types/chat";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { ClarificationOptions } from "./ClarificationOptions";
 import { ResearchPanel } from "./ResearchPanel";
 import { CitationList } from "./CitationList";
 import { FollowUpQuestions } from "./FollowUpQuestions";
@@ -21,6 +22,7 @@ import {
 interface MessageItemProps {
   message: Message;
   onFollowUpSelect?: (question: string) => void;
+  onClarificationSelect?: (value: string) => void;
   onScope2Action?: (action: Scope2Action) => void;
   onRegenerate?: () => void;
   isStreamingThisMessage?: boolean;
@@ -29,6 +31,7 @@ interface MessageItemProps {
 export function MessageItem({
   message,
   onFollowUpSelect,
+  onClarificationSelect,
   onScope2Action,
   onRegenerate,
   isStreamingThisMessage,
@@ -157,6 +160,14 @@ export function MessageItem({
             <span className="inline-block w-2 h-4 ml-1 bg-emerald-500 animate-pulse align-middle" />
           )}
         </div>
+
+        {message.clarification && (
+          <ClarificationOptions
+            prompt={message.clarification}
+            onSelect={(value) => onClarificationSelect?.(value)}
+            disabled={isStreamingThisMessage}
+          />
+        )}
 
         <Scope2Report
           state={message.scope2State}

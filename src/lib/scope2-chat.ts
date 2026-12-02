@@ -9,6 +9,8 @@ import type {
   ScopeCalculation,
 } from "./emissions";
 import type {
+  ClarificationPrompt,
+  PendingClarification,
   Scope2Action,
   Scope2ConversationState,
   Scope2Factor,
@@ -50,6 +52,86 @@ const EU_REGION_PATTERN = /\b(?:eu|european union)\b/i;
 export interface ExtractedElectricity {
   value: number;
   unit: ElectricityUnit;
+}
+
+export type Scope2ClarificationChoice =
+  | "annual-kwh"
+  | "monthly-kwh"
+  | "bill"
+  | "other";
+
+export function getScope2ClarificationChoice(
+  text: string
+): Scope2ClarificationChoice | undefined {
+  const choice = text.trim();
+  if (/^(?:i(?:'|’)ll|i will) provide annual electricity consumption in kwh\.?$/i.test(choice)) {
+    return "annual-kwh";
+  }
+  if (/^(?:i(?:'|’)ll|i will) provide the combined total from my monthly electricity bills in kwh\.?$/i.test(choice)) {
+    return "monthly-kwh";
+  }
+  if (/^(?:i(?:'|’)ll|i will) provide the combined kwh total from my electricity bills\.?$/i.test(choice)) {
+    return "bill";
+  }
+  if (/^other$/i.test(choice)) return "other";
+  return undefined;
+}
+
+export function parseBareScope2Electricity(
+  text: string
+): { value: number; unit: "kWh" } | undefined {
+  const match = text.trim().match(/^(\d[\d,]*(?:\.\d+)?)\s*(?:kwh)?$/i);
+  if (!match) return undefined;
+  const value = Number(match[1].replace(/,/g, ""));
+  return Number.isFinite(value) && value > 0
+    ? { value, unit: "kWh" }
+    : undefined;
+}
+
+export function createScope2ConsumptionClarification(
+  originalRequest: string,
+  selectedOption?: Scope2ClarificationChoice
+): { prompt: ClarificationPrompt; context: PendingClarification } {
+  const questions: Record<Scope2ClarificationChoice, string> = {
+    "annual-kwh": "What was the annual electricity consumption in kWh?",
+    "monthly-kwh":
+      "What is the combined consumption across the reporting period, in kWh? Add the applicable monthly bills before entering the total.",
+    bill: "What is the combined kWh total across the reporting period? Please include which billing period it covers.",
+    other:
+      "Type the electricity amount and its unit (kWh, MWh, GWh, TWh, or GJ).",
+  };
+  const question = selectedOption
+    ? questions[selectedOption]
+    : "How would you like to provide the electricity consumption?";
+  return {
+    prompt: {
+      question,
+      options: selectedOption
+        ? []
+        : [
+            {
+              label: "Annual electricity consumption (kWh)",
+              value: "I'll provide annual electricity consumption in kWh.",
+            },
+            {
+              label: "Monthly bills (I'll provide their combined kWh total)",
+              value:
+                "I'll provide the combined total from my monthly electricity bills in kWh.",
+            },
+            {
+              label: "Combined total from electricity bills",
+              value:
+                "I'll provide the combined kWh total from my electricity bills.",
+            },
+            { label: "Other", value: "Other" },
+          ],
+    },
+    context: {
+      kind: "scope2-electricity",
+      originalRequest,
+      ...(selectedOption ? { selectedOption } : {}),
+    },
+  };
 }
 
 export type ElectricityUnit = "kWh" | "MWh" | "GWh" | "TWh" | "GJ";

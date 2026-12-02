@@ -6,10 +6,12 @@ import {
   calculateFleetDieselScope1,
   calculateIntensity,
   calculateScope2,
+  calculateUserProvidedVolumeFactor,
   CalorificBasisMismatchError,
   convertUnit,
   GwpEdition,
   GwpFactorSet,
+  parseUserProvidedVolumeFactor,
 } from "../src/lib/emissions";
 
 function gwpFactors(edition: GwpEdition): GwpFactorSet {
@@ -143,4 +145,25 @@ test("fleet diesel Scope 1 emissions use unrounded intermediate values", () => {
   assert.equal(result.annualFuelLitres, 100_000 / 15);
   assert.equal(result.annualEmissionsKgCO2e.toFixed(2), "17866.67");
   assert.equal(result.annualEmissionsTonnesCO2e.toFixed(2), "17.87");
+});
+
+test("user-provided boiler diesel quantity and factor calculate without more questions", () => {
+  const parsed = parseUserProvidedVolumeFactor(
+    "A factory burns 5,000 litres of diesel in its boilers. Using an emission factor of 2.68 kg CO₂e/litre, calculate its Scope 1 emissions."
+  );
+  assert.deepEqual(parsed, {
+    quantityLitres: 5_000,
+    factorValue: 2.68,
+    factorMassUnit: "kg",
+    gasUnit: "CO2e",
+    activity: "diesel combustion",
+  });
+  assert.deepEqual(
+    calculateUserProvidedVolumeFactor(parsed!),
+    {
+      emissionsKg: 13_400,
+      emissionsTonnes: 13.4,
+      emissionsUnit: "CO2e",
+    }
+  );
 });
