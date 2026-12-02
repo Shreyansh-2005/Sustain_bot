@@ -10,6 +10,15 @@ import {
   executeMivesScore,
   MivesCalculationInput,
 } from "../src/lib/mives";
+import {
+  calculateUserMivesValueFunction,
+  getMissingUserMivesAssessmentInputs,
+  parseUserMivesValueFunction,
+  renderUserMivesValueFunction,
+  renderUserMivesAssessment,
+  userMivesLabelsAreExplicit,
+  userMivesNumbersAreExplicit,
+} from "../src/lib/mives-user-input";
 import type { WebSource } from "../src/lib/search";
 
 const packagingRequest =
@@ -412,4 +421,124 @@ test("linear MIVES values are deterministic and missing values are rejected", ()
     ],
   };
   assert.throws(() => executeMivesScore(input), /Missing finite value/);
+});
+
+test("user-provided decreasing convex raw material cost computes MIVES 0.11", () => {
+  const prompt =
+    "Calculate the MIVES value function for a raw material cost of Rs 57,500, decreasing convex, Xmax = 40,500, Xmin = 68,100, C = 50,000, K = 0.1, P = 2.3";
+  const parsed = parseUserMivesValueFunction(prompt);
+  assert.equal(parsed.kind, "complete");
+  if (parsed.kind !== "complete") return;
+  assert.equal(parsed.input.value, 57_500);
+  assert.equal(parsed.input.indicatorName, "raw material cost");
+  assert.equal(parsed.input.xMax, 40_500);
+  assert.equal(parsed.input.xMin, 68_100);
+  assert.ok(Math.abs(calculateUserMivesValueFunction(parsed.input) - 0.11) < 0.005);
+  const report = renderUserMivesValueFunction(
+    parsed.input,
+    calculateUserMivesValueFunction(parsed.input)
+  );
+  assert.match(report, /57,500 Rs.*user-provided/);
+  assert.match(report, /Formula:/);
+  assert.match(report, /0\.11.*calculated/);
+});
+
+test("user-provided value-function examples produce 0.37 and 0.51", () => {
+  for (const [value, expected] of [
+    [50_210, 0.37],
+    [47_643, 0.51],
+  ] as const) {
+    const parsed = parseUserMivesValueFunction(
+      `Calculate the MIVES value function for a raw material cost of Rs ${value}, decreasing convex, Xmax = 40,500, Xmin = 68,100, C = 50,000, K = 0.1, P = 2.3`
+    );
+    assert.equal(parsed.kind, "complete");
+    if (parsed.kind !== "complete") continue;
+    assert.ok(
+      Math.abs(calculateUserMivesValueFunction(parsed.input) - expected) < 0.005
+    );
+  }
+});
+
+test("user-provided AP value reaches the capped maximum", () => {
+  const parsed = parseUserMivesValueFunction(
+    "Calculate the MIVES value function for AP 5.23, decreasing convex, Xmax = 5.83, Xmin = 37.4, C = 12, K = 0.1, P = 2.3"
+  );
+  assert.equal(parsed.kind, "complete");
+  if (parsed.kind !== "complete") return;
+  assert.equal(calculateUserMivesValueFunction(parsed.input), 1);
+});
+
+test("an incomplete user-supplied value function reports missing inputs without calculating", () => {
+  const parsed = parseUserMivesValueFunction(
+    "Calculate the MIVES value function for raw material cost Rs 57,500, decreasing convex, Xmax = 40,500, Xmin = 68,100, C = 50,000, K = 0.1"
+  );
+  assert.deepEqual(parsed, { kind: "missing", fields: ["P"] });
+});
+
+test("a complete user-supplied assessment uses the deterministic MIVES scorer", () => {
+  const input: MivesCalculationInput = {
+    title: "User supplied comparison",
+    criteriaTree: [
+      {
+        id: "cost",
+        name: "Cost",
+        weight: 1,
+        indicators: [
+          {
+            id: "price",
+            name: "Raw cost",
+            unit: "Rs",
+            direction: "decreasing",
+            xMin: 40_500,
+            xMax: 68_100,
+            curveShape: "convex",
+            C: 50_000,
+            K: 0.1,
+            P: 2.3,
+            weight: 1,
+          },
+        ],
+      },
+    ],
+    alternatives: [
+      { name: "Option A", indicatorValues: { price: 57_500 } },
+      { name: "Option B", indicatorValues: { price: 50_210 } },
+    ],
+  };
+  const report = renderUserMivesAssessment(input);
+  assert.match(report, /user-provided inputs/);
+  assert.match(report, /57,500 Rs/);
+  assert.match(report, /0\.112/);
+  assert.deepEqual(getMissingUserMivesAssessmentInputs(input), []);
+  assert.equal(
+    userMivesNumbersAreExplicit(
+      input,
+      "Full assessment: weights 1 and 1; raw cost values 57,500 and 50,210 Rs; Xmin 40,500, Xmax 68,100, C 50,000, K 0.1, P 2.3."
+    ),
+    true
+  );
+  const completePrompt =
+    "Full MIVES assessment for Cost: Raw cost in Rs for Option A and Option B, decreasing convex. Weights 1 and 1; values 57,500 and 50,210; Xmin 40,500, Xmax 68,100, C 50,000, K 0.1, P 2.3.";
+  assert.equal(userMivesLabelsAreExplicit(input, completePrompt), true);
+  const incompleteInput: MivesCalculationInput = {
+    ...input,
+    alternatives: [
+      input.alternatives[0],
+      { name: "Option B", indicatorValues: {} },
+    ],
+  };
+  assert.deepEqual(getMissingUserMivesAssessmentInputs(incompleteInput), [
+    "Option B: Raw cost",
+  ]);
+  assert.equal(
+    userMivesNumbersAreExplicit(
+      input,
+      "Values are 57,500 and 50,210 with bounds 40,500 and 68,100."
+    ),
+    false
+  );
+  assert.equal(
+    userMivesLabelsAreExplicit(input, "All the numeric values were supplied."),
+    false
+  );
 });

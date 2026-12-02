@@ -34,6 +34,16 @@ import {
 } from "@/lib/mives-assessment";
 import type { MivesSearchPlan } from "@/lib/mives-assessment";
 import {
+  calculateUserMivesValueFunction,
+  getMissingUserMivesAssessmentInputs,
+  isUserMivesFullAssessmentRequest,
+  parseUserMivesValueFunction,
+  renderUserMivesAssessment,
+  renderUserMivesValueFunction,
+  userMivesLabelsAreExplicit,
+  userMivesNumbersAreExplicit,
+} from "@/lib/mives-user-input";
+import {
   getSourceAccessSummary,
   retrieveResearchSources,
   searchResearchSources,
@@ -75,6 +85,74 @@ const FleetEmissionExtractionSchema = z
     kmPerLitre: z.number().positive().nullable(),
     emissionFactor: z.number().positive().nullable(),
     emissionFactorUnit: z.string().trim().min(1).nullable(),
+  })
+  .strict();
+
+const MivesIndicatorInputSchema = z
+  .object({
+    id: z.string().trim().min(1),
+    name: z.string().trim().min(1),
+    unit: z.string().trim().min(1),
+    direction: z.enum(["increasing", "decreasing"]),
+    xMin: z.number().finite(),
+    xMax: z.number().finite(),
+    curveShape: z.enum(["convex", "concave", "linear", "s-shaped"]),
+    C: z.number().positive().optional(),
+    K: z.number().positive().optional(),
+    P: z.number().positive().optional(),
+    weight: z.number().positive(),
+  })
+  .strict();
+
+const MivesSubcriterionInputSchema = z
+  .object({
+    id: z.string().trim().min(1),
+    name: z.string().trim().min(1),
+    weight: z.number().positive(),
+    indicators: z.array(MivesIndicatorInputSchema).min(1),
+  })
+  .strict();
+
+const MivesCriterionInputSchema = z
+  .object({
+    id: z.string().trim().min(1),
+    name: z.string().trim().min(1),
+    weight: z.number().positive(),
+    indicators: z.array(MivesIndicatorInputSchema).optional(),
+    subcriteria: z.array(MivesSubcriterionInputSchema).optional(),
+  })
+  .strict()
+  .refine(
+    (criterion) =>
+      Boolean(criterion.indicators?.length) !==
+      Boolean(criterion.subcriteria?.length),
+    "Each MIVES requirement must contain either indicators or subcriteria."
+  );
+
+const UserMivesAssessmentInputSchema = z
+  .object({
+    title: z.string().trim().min(1).optional(),
+    functionalUnit: z.string().trim().min(1).optional(),
+    systemBoundary: z.string().trim().min(1).optional(),
+    criteriaTree: z.array(MivesCriterionInputSchema).min(1),
+    alternatives: z
+      .array(
+        z
+          .object({
+            name: z.string().trim().min(1),
+            indicatorValues: z.record(z.number().finite()),
+          })
+          .strict()
+      )
+      .min(2)
+      .max(8),
+  })
+  .strict();
+
+const UserMivesAssessmentExtractionSchema = z
+  .object({
+    input: UserMivesAssessmentInputSchema.nullable(),
+    missingFields: z.array(z.string().trim().min(1)),
   })
   .strict();
 
@@ -599,6 +677,11 @@ export async function POST(req: NextRequest) {
       );
     }
     const mivesRequest = isMivesAssessmentRequest(lastUserMessage.content);
+    const userMivesValueFunction = parseUserMivesValueFunction(
+      lastUserMessage.content
+    );
+    const userMivesFullAssessmentRequest =
+      isUserMivesFullAssessmentRequest(lastUserMessage.content);
 
     const configuredProviders: Array<{
       provider: Provider;
@@ -948,6 +1031,114 @@ export async function POST(req: NextRequest) {
           }
 
           if (mivesRequest) {
+            if (userMivesValueFunction.kind === "missing") {
+              sendEvent({
+                type: "text_delta",
+                delta: `I can calculate this MIVES value function without web research, but I need: ${userMivesValueFunction.fields.join(", ")}. Please provide those inputs; I will not estimate them.`,
+              });
+              sendEvent({ type: "done" });
+              controller.close();
+              return;
+            }
+            if (userMivesValueFunction.kind === "complete") {
+              const result = calculateUserMivesValueFunction(
+                userMivesValueFunction.input
+              );
+              sendEvent({
+                type: "text_delta",
+                delta: renderUserMivesValueFunction(
+                  userMivesValueFunction.input,
+                  result
+                ),
+              });
+              sendEvent({ type: "done" });
+              controller.close();
+              return;
+            }
+
+            if (userMivesFullAssessmentRequest) {
+              const client = createProviderClient(provider, providerKey);
+              const userContext = recentMessages
+                .filter((message) => message.role === "user")
+                .map((message) => message.content)
+                .join("\n");
+              const extractionResponse =
+                await client.chat.completions.create({
+                  model: selectedProvider.model,
+                  messages: [
+                    {
+                      role: "system",
+                      content:
+                        "Extract a complete MIVES assessment input from user messages only. Return JSON with exactly input and missingFields. input must be null unless every requirement/criterion/indicator, weight, unit, value-function direction and shape, bounds, required C/K/P parameters, at least two alternatives, and each alternative's value for every indicator are explicitly provided by the user. Never invent, calculate, infer, normalize, or source a value. Include a numeric value only if that exact number appears in a user message. Use an empty missingFields array only when input is complete. For nonlinear functions, C, K, and P are required. For linear functions, omit C, K, and P. Structure the criteria as direct indicators or subcriteria, not both.",
+                    },
+                    { role: "user", content: userContext },
+                  ],
+                  temperature: 0,
+                  response_format: { type: "json_object" },
+                });
+              const extractionText =
+                extractionResponse.choices[0]?.message?.content;
+              let extracted:
+                | ReturnType<
+                    typeof UserMivesAssessmentExtractionSchema.safeParse
+                  >
+                | null = null;
+              if (extractionText) {
+                try {
+                  extracted = UserMivesAssessmentExtractionSchema.safeParse(
+                    JSON.parse(extractionText)
+                  );
+                } catch {
+                  extracted = null;
+                }
+              }
+
+              if (!extracted?.success || !extracted.data.input) {
+                const missing =
+                  extracted?.success && extracted.data.missingFields.length
+                    ? extracted.data.missingFields
+                    : [
+                        "all alternatives and their indicator values",
+                        "indicator units and value-function direction/shape",
+                        "bounds and all required weights and curve parameters",
+                      ];
+                sendEvent({
+                  type: "text_delta",
+                  delta: `I can calculate a complete user-supplied MIVES assessment without research, but no score was produced because these inputs are missing or could not be validated: ${missing.join("; ")}. Please provide them explicitly; I will not estimate.`,
+                });
+                sendEvent({ type: "done" });
+                controller.close();
+                return;
+              }
+
+              const assessmentInput = extracted.data.input;
+              const missingFields = [
+                ...extracted.data.missingFields,
+                ...getMissingUserMivesAssessmentInputs(assessmentInput),
+              ];
+              if (
+                missingFields.length > 0 ||
+                !userMivesNumbersAreExplicit(assessmentInput, userContext) ||
+                !userMivesLabelsAreExplicit(assessmentInput, userContext)
+              ) {
+                sendEvent({
+                  type: "text_delta",
+                  delta: `I can calculate this assessment without research, but no score was produced because some required inputs are missing or could not be matched exactly to your messages${missingFields.length ? `: ${missingFields.join("; ")}` : "."} Please restate the missing values explicitly; I will not estimate.`,
+                });
+                sendEvent({ type: "done" });
+                controller.close();
+                return;
+              }
+
+              sendEvent({
+                type: "text_delta",
+                delta: renderUserMivesAssessment(assessmentInput),
+              });
+              sendEvent({ type: "done" });
+              controller.close();
+              return;
+            }
+
             if (!enableWebResearch) {
               throw new Error(
                 "MIVES assessment requires web research. Enable research and retry; no score was produced."
