@@ -1,0 +1,44 @@
+{
+  "schemaVersion": "1.0.0",
+  "factors": [
+    {
+      "id": "cea-india-fy2025-26",
+      "label": "India — CEA all-India weighted average",
+      "region": "India",
+      "value": 0.675,
+      "displayValue": "0.675",
+      "unit": "tCO2/MWh",
+      "source": "CEA CO2 Baseline Database",
+      "sourceUrl": "https://cea.nic.in/",
+      "year": "FY2025-26",
+      "version": "v22.0",
+      "notes": "All-India weighted-average CO2 factor; not combined margin, operating margin, or lifecycle CO2e."
+    },
+    {
+      "id": "cea-india-fy2024-25",
+      "label": "India — CEA all-India weighted average",
+      "region": "India",
+      "value": 0.71,
+      "displayValue": "0.710",
+      "unit": "tCO2/MWh",
+      "source": "CEA CO2 Baseline Database",
+      "sourceUrl": "https://cea.nic.in/",
+      "year": "FY2024-25",
+      "version": "v21.0",
+      "notes": "All-India weighted-average CO2 factor; not combined margin, operating margin, or lifecycle CO2e."
+    },
+    {
+      "id": "ember-eu-2025",
+      "label": "European Union — total-generation average",
+      "region": "European Union",
+      "value": 0.210839,
+      "displayValue": "0.210839",
+      "unit": "tCO2e/MWh",
+      "source": "Ember Yearly Electricity Data",
+      "sourceUrl": "https://ember-energy.org/data/yearly-electricity-data/",
+      "year": "2025",
+      "version": "2026-12-01 release",
+      "notes": "EU region, calendar-year 2025 Total generation row; published intensity 210.839 gCO2e/kWh, normalized to tCO2e/MWh. This aggregate CO2e source has no gas-level breakdown and is not an FY2025-26 factor."
+    }
+  ]
+}

@@ -6,7 +6,12 @@ export interface Citation {
   url: string;
   snippet: string;
   doi?: string;
-  type?: "journal" | "report" | "standard" | "lca-database";
+  type?: "journal" | "report" | "standard" | "lca-database" | "dataset" | "epd";
+  accessStatus?: "full-text" | "abstract-only" | "metadata-only" | "failed" | "restricted";
+  accessFormat?: "pdf" | "xml" | "html" | "text" | "abstract" | "dataset";
+  accessNote?: string;
+  pageCount?: number;
+  tableCount?: number;
 }
 
 export type ResearchStepStatus = "pending" | "active" | "completed";
@@ -25,6 +30,32 @@ export interface ResearchData {
   sourcesAnalyzedCount: number;
   totalTimeSeconds: number;
   isComplete: boolean;
+  sourceAccessEvents?: ResearchSourceEvent[];
+  evidenceEvents?: ResearchEvidenceEvent[];
+}
+
+export interface ResearchSourceEvent {
+  title: string;
+  url: string;
+  discoverySource: string;
+  status: "full-text" | "abstract-only" | "metadata-only" | "failed" | "restricted";
+  format?: "pdf" | "xml" | "html" | "text" | "abstract" | "dataset";
+  pageCount?: number;
+  tableCount?: number;
+  note: string;
+}
+
+export interface ResearchEvidenceEvent {
+  indicator: string;
+  alternative: string;
+  value?: number;
+  unit?: string;
+  sourceTitle: string;
+  sourceUrl: string;
+  location: string;
+  status: "accepted" | "rejected" | "conflict";
+  reason: string;
+  excerpt: string;
 }
 
 export interface UploadedFile {
@@ -33,6 +64,55 @@ export interface UploadedFile {
   size: string;
   type: string;
 }
+
+export interface Scope2Factor {
+  id: string;
+  label: string;
+  region: string;
+  value: number;
+  displayValue?: string;
+  unit: "tCO2/MWh" | "tCO2e/MWh";
+  source: string;
+  sourceUrl?: string;
+  year: string;
+  version: string;
+  notes?: string;
+  userProvided?: boolean;
+}
+
+export type Scope2FactorOption =
+  | (Scope2Factor & { recommended?: boolean })
+  | {
+      id: "user-provided";
+      label: "I'll provide my own value";
+      userProvided: true;
+    };
+
+export interface Scope2ConversationState {
+  electricity: {
+    value: number;
+    unit: "kWh" | "MWh" | "GWh" | "TWh" | "GJ";
+  };
+  region?: string;
+  reportingYear?: string;
+  factor?: Scope2Factor;
+  gwpEdition: "AR5" | "AR6";
+  framework: "GHG Protocol";
+  status: "awaiting-factor" | "awaiting-user-factor" | "choosing-gwp" | "complete";
+  result?: {
+    value: number;
+    unit: "tCO2" | "tCO2e";
+  };
+  warning?: string;
+  pendingFactorLabel?: string;
+}
+
+export type Scope2Action =
+  | { type: "change-factor" }
+  | { type: "select-factor"; factorId: string }
+  | { type: "provide-own-factor"; value: number; unit: string }
+  | { type: "change-gwp" }
+  | { type: "select-gwp"; edition: "AR5" | "AR6" };
 
 export interface Message {
   id: string;
@@ -43,6 +123,9 @@ export interface Message {
   research?: ResearchData;
   citations?: Citation[];
   followUps?: string[];
+  followUpError?: string;
+  scope2State?: Scope2ConversationState;
+  scope2FactorOptions?: Scope2FactorOption[];
   isStreaming?: boolean;
 }
 
@@ -54,15 +137,10 @@ export interface Conversation {
   updatedAt: string;
   category?: "Mobility" | "Materials" | "Energy" | "LCA" | "General";
   messages: Message[];
+  scope2State?: Scope2ConversationState;
 }
 
 export interface UserSettings {
   theme: "light" | "dark" | "system";
-  lcaStandard: "ISO 14040/44" | "GHG Protocol" | "EN 15804" | "IPCC AR6";
-  gridCarbonIntensity: "Global (440g CO2/kWh)" | "EU Grid (230g CO2/kWh)" | "US Grid (380g CO2/kWh)" | "Clean/Renewable (25g CO2/kWh)";
   enableDeepResearch: boolean;
-  citationStyle: "academic" | "compact";
-  apiKey?: string;
-  apiProvider?: "auto" | "openrouter" | "groq" | "openai";
-  customModel?: string;
 }

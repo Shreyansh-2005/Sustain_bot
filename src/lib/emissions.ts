@@ -232,7 +232,7 @@ export interface ScopeCalculation {
 
 export interface Scope2Input {
   electricity: InputValue<ElectricityUnit>;
-  factor: FactorRecord<"tCO2/MWh">;
+  factor: FactorRecord<"tCO2/MWh" | "tCO2e/MWh">;
   gwpFactors: GwpFactorSet;
 }
 
@@ -244,8 +244,29 @@ export function calculateScope2(input: Scope2Input): ScopeCalculation {
     "MWh"
   );
   requireFactor(input.factor, "Scope 2");
-  if (input.factor.unit !== "tCO2/MWh") {
-    throw new UnitMismatchError(input.factor.unit, "tCO2/MWh");
+  if (
+    input.factor.unit !== "tCO2/MWh" &&
+    input.factor.unit !== "tCO2e/MWh"
+  ) {
+    throw new UnitMismatchError(input.factor.unit, "tCO2/MWh or tCO2e/MWh");
+  }
+
+  if (input.factor.unit === "tCO2e/MWh") {
+    const totalCo2e = {
+      value: electricityMWh * input.factor.value,
+      unit: "tCO2e" as const,
+      label: "calculated" as const,
+    };
+    return {
+      scope: "Scope 2",
+      gwpEdition: input.gwpFactors.edition,
+      gasBreakdown: [],
+      totalCo2e,
+      emissionFactors: [input.factor],
+      assumptions: [
+        "The selected grid factor is already an aggregate CO2e intensity; the source does not provide a gas-level breakdown.",
+      ],
+    };
   }
 
   const result = calculateCo2e(
@@ -297,6 +318,54 @@ export interface FuelInput {
 export interface Scope1Calculation extends ScopeCalculation {
   scope: "Scope 1";
   fuelEnergy: NumericValue<"GJ">;
+}
+
+export interface FleetDieselScope1Input {
+  vehicles: number;
+  kmPerVehicle: number;
+  kmPerLitre: number;
+  emissionFactor: number;
+  emissionFactorUnit: string;
+}
+
+export interface FleetDieselScope1Calculation {
+  annualDistanceKm: number;
+  annualFuelLitres: number;
+  annualEmissionsKgCO2e: number;
+  annualEmissionsTonnesCO2e: number;
+}
+
+export function calculateFleetDieselScope1(
+  input: FleetDieselScope1Input
+): FleetDieselScope1Calculation {
+  if (!Number.isInteger(input.vehicles)) {
+    throw new RangeError("Vehicle count must be a whole number.");
+  }
+  assertFinitePositive(input.vehicles, "Vehicle count");
+  assertFinitePositive(input.kmPerVehicle, "Annual kilometres per vehicle");
+  assertFinitePositive(input.kmPerLitre, "Kilometres per litre");
+  assertFinitePositive(input.emissionFactor, "Diesel emission factor");
+
+  const normalizedFactorUnit = input.emissionFactorUnit
+    .toLowerCase()
+    .replace(/\s+/g, "");
+  if (
+    normalizedFactorUnit !== "kgco2e/litre" &&
+    normalizedFactorUnit !== "kgco2e/liter"
+  ) {
+    throw new UnitMismatchError(input.emissionFactorUnit, "kg CO2e/litre");
+  }
+
+  const annualDistanceKm = input.vehicles * input.kmPerVehicle;
+  const annualFuelLitres = annualDistanceKm / input.kmPerLitre;
+  const annualEmissionsKgCO2e = annualFuelLitres * input.emissionFactor;
+
+  return {
+    annualDistanceKm,
+    annualFuelLitres,
+    annualEmissionsKgCO2e,
+    annualEmissionsTonnesCO2e: annualEmissionsKgCO2e / 1000,
+  };
 }
 
 function factorToTonnesPerGJ(factor: FuelEmissionFactor): number {

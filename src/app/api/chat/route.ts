@@ -1,8 +1,43 @@
 import { NextRequest, NextResponse } from "next/server";
 import OpenAI from "openai";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
-import { Citation } from "@/types/chat";
+import { z } from "zod";
+import type {
+  Citation,
+  Scope2Action,
+  Scope2ConversationState,
+  Scope2Factor,
+} from "@/types/chat";
 import { searchScientificSources, WebSource } from "@/lib/search";
+import { calculateFleetDieselScope1 } from "@/lib/emissions";
+import {
+  buildScope2FactorState,
+  calculateScope2ChatState,
+  extractElectricity,
+  extractRegion,
+  extractReportingYear,
+  extractUserGridFactor,
+  findGridFactorById,
+  getScope2FactorOptions,
+  isScope2CalculationRequest,
+  makeInitialScope2State,
+  normalizeElectricityToMWh,
+  resolveGridFactor,
+  validateNumericProvenance,
+} from "@/lib/scope2-chat";
+import {
+  buildMivesAssessment,
+  createMivesSearchPlanPrompt,
+  createMivesResearchPrompt,
+  isMivesAssessmentRequest,
+  parseMivesSearchPlan,
+} from "@/lib/mives-assessment";
+import type { MivesSearchPlan } from "@/lib/mives-assessment";
+import {
+  getSourceAccessSummary,
+  retrieveResearchSources,
+  searchResearchSources,
+} from "@/lib/research-sources";
 
 export const runtime = "nodejs";
 
@@ -13,14 +48,8 @@ Core mandate:
 2. Never fabricate statistics, publications, citations, or URLs. Explain uncertainty, assumptions, and system boundaries.
 3. Consider regional electricity carbon intensity, supply-chain geography, and local waste infrastructure where relevant.
 4. Use clear Markdown and concise comparative tables where useful.
-5. End with exactly three suggested follow-up questions in this format:
-\`\`\`follow_ups
-[
-  "First insightful follow-up question?",
-  "Second insightful follow-up question?",
-  "Third insightful follow-up question?"
-]
-\`\`\``;
+5. Never calculate emissions or provide numerical emissions results in free-form text. The server handles supported calculations with validated inputs and sourced factors; otherwise ask for the missing information.
+6. Do not include follow-up questions or a follow_ups block in the answer; suggestions are generated separately.`;
 
 type Provider = "openrouter" | "groq" | "openai";
 type ChatMessage = { role: "user" | "assistant"; content: string };
@@ -28,11 +57,8 @@ type ChatMessage = { role: "user" | "assistant"; content: string };
 interface ChatRequestBody {
   messages: ChatMessage[];
   enableWebResearch?: boolean;
-  lcaStandard?: string;
-  gridCarbonIntensity?: string;
-  apiKey?: string;
-  apiProvider?: "auto" | Provider;
-  customModel?: string;
+  scope2State?: Scope2ConversationState;
+  scope2Action?: Scope2Action;
 }
 
 interface OpenAIWebAnnotation {
@@ -40,6 +66,364 @@ interface OpenAIWebAnnotation {
   end_index: number;
   title?: string;
   url: string;
+}
+
+const FleetEmissionExtractionSchema = z
+  .object({
+    vehicles: z.number().int().positive().nullable(),
+    kmPerVehicle: z.number().positive().nullable(),
+    kmPerLitre: z.number().positive().nullable(),
+    emissionFactor: z.number().positive().nullable(),
+    emissionFactorUnit: z.string().trim().min(1).nullable(),
+  })
+  .strict();
+
+const FollowUpsSchema = z
+  .object({
+    followUps: z.array(z.string().trim().min(1)).length(3),
+  })
+  .strict();
+
+const EmissionsIntentSchema = z
+  .object({
+    intent: z.enum([
+      "none",
+      "scope2-electricity",
+      "scope1-fleet",
+      "other-emissions-calculation",
+    ]),
+    region: z.enum(["India", "European Union", "other", "unknown"]),
+  })
+  .strict();
+
+const Scope2FactorSchema = z
+  .object({
+    id: z.string().min(1),
+    label: z.string().min(1),
+    region: z.string().min(1),
+    value: z.number().positive(),
+    displayValue: z.string().optional(),
+    unit: z.enum(["tCO2/MWh", "tCO2e/MWh"]),
+    source: z.string().min(1),
+    sourceUrl: z.string().url().optional(),
+    year: z.string().min(1),
+    version: z.string().min(1),
+    notes: z.string().optional(),
+    userProvided: z.boolean().optional(),
+  })
+  .strict();
+
+const Scope2ConversationStateSchema = z
+  .object({
+    electricity: z.object({
+      value: z.number().positive(),
+      unit: z.enum(["kWh", "MWh", "GWh", "TWh", "GJ"]),
+    }).strict(),
+    region: z.string().optional(),
+    reportingYear: z.string().optional(),
+    factor: Scope2FactorSchema.optional(),
+    gwpEdition: z.enum(["AR5", "AR6"]),
+    framework: z.literal("GHG Protocol"),
+    status: z.enum([
+      "awaiting-factor",
+      "awaiting-user-factor",
+      "choosing-gwp",
+      "complete",
+    ]),
+    result: z
+      .object({
+        value: z.number().nonnegative(),
+        unit: z.enum(["tCO2", "tCO2e"]),
+      })
+      .strict()
+      .optional(),
+    warning: z.string().optional(),
+    pendingFactorLabel: z.string().optional(),
+  })
+  .strict();
+
+const Scope2ActionSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("change-factor") }).strict(),
+  z
+    .object({
+      type: z.literal("select-factor"),
+      factorId: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("provide-own-factor"),
+      value: z.number().positive(),
+      unit: z.string().min(1),
+    })
+    .strict(),
+  z.object({ type: z.literal("change-gwp") }).strict(),
+  z
+    .object({
+      type: z.literal("select-gwp"),
+      edition: z.enum(["AR5", "AR6"]),
+    })
+    .strict(),
+]);
+
+function isFleetDieselScope1Request(query: string): boolean {
+  return (
+    /\b(?:diesel|fuel)\b/i.test(query) &&
+    /\bvehicles?\b/i.test(query) &&
+    /\b(?:scope\s*1|emissions?)\b/i.test(query) &&
+    /\b(?:calculate|compute|work out|how much)\b/i.test(query)
+  );
+}
+
+function parseValidatedModelJson<T>(
+  content: string,
+  schema: z.ZodType<T>,
+  description: string
+): T {
+  let value: unknown;
+  try {
+    value = JSON.parse(content);
+  } catch {
+    throw new Error(`${description} was not valid JSON.`);
+  }
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    throw new Error(`${description} did not match the required schema.`);
+  }
+  return parsed.data;
+}
+
+function formatNumber(value: number, decimals = 0): string {
+  return value.toLocaleString("en-US", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: decimals,
+  });
+}
+
+function calculateScope2Report(
+  state: Scope2ConversationState,
+  factor: Scope2Factor
+): { state: Scope2ConversationState; answer: string } {
+  const report = calculateScope2ChatState(state, factor);
+  const inputValue = formatNumber(state.electricity.value, 6);
+  const inputUnit = state.electricity.unit;
+  const normalizedMWh = normalizeElectricityToMWh(
+    state.electricity.value,
+    state.electricity.unit
+  );
+  const factorValue = factor.displayValue || formatNumber(factor.value, 6);
+  const answer = [
+    "## Scope 2 electricity result",
+    "",
+    `- Electricity: **${inputValue} ${inputUnit}** (user-provided)`,
+    `- Normalized electricity: **${formatNumber(normalizedMWh, 6)} MWh** (calculated)`,
+    `- Emission factor: **${factorValue} ${factor.unit}** (${factor.userProvided ? "user-provided" : "retrieved"}; ${factor.source}; ${factor.year}; ${factor.version})`,
+    `- Calculated emissions: **${formatNumber(report.calculation.totalCo2e.value, 6)} ${report.resultUnit}**`,
+    ...(report.state.warning
+      ? ["", `**BRSR warning:** ${report.state.warning}`]
+      : []),
+    ...(factor.notes ? ["", `Factor note: ${factor.notes}`] : []),
+  ].join("\n");
+
+  return { state: report.state, answer };
+}
+
+async function createStructuredFollowUps(
+  client: OpenAI,
+  model: string,
+  userRequest: string,
+  answer: string
+): Promise<string[]> {
+  const response = await client.chat.completions.create({
+    model,
+    messages: [
+      {
+        role: "system",
+        content:
+          'Return JSON only with exactly one field: {"followUps":["question 1","question 2","question 3"]}. Write exactly three concise, relevant follow-up questions. Do not include an answer or any other fields.',
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          userRequest,
+          assistantAnswer: answer.slice(-6000),
+        }),
+      },
+    ],
+    temperature: 0.2,
+    response_format: { type: "json_object" },
+  });
+  const content = response.choices[0]?.message?.content;
+  if (typeof content !== "string" || !content.trim()) {
+    throw new Error("The follow-up model returned no structured response.");
+  }
+  return parseValidatedModelJson(
+    content,
+    FollowUpsSchema,
+    "Follow-up response"
+  ).followUps;
+}
+
+function createProviderClient(provider: Provider, apiKey: string): OpenAI {
+  return new OpenAI({
+    apiKey,
+    ...(provider === "openrouter"
+      ? {
+          baseURL: "https://openrouter.ai/api/v1",
+          defaultHeaders: {
+            "HTTP-Referer": "http://localhost:3000",
+            "X-Title": "SustainAI Sustainability Research",
+          },
+        }
+      : provider === "groq"
+        ? { baseURL: "https://api.groq.com/openai/v1" }
+        : {}),
+  });
+}
+
+async function classifyEmissionsRequest(
+  client: OpenAI,
+  model: string,
+  messages: ChatMessage[],
+  scope2State?: Scope2ConversationState
+): Promise<z.infer<typeof EmissionsIntentSchema>> {
+  const response = await client.chat.completions.create({
+    model,
+    messages: [
+      {
+        role: "system",
+        content:
+          'Classify the latest user request. Return JSON only with exactly: {"intent":"none|scope2-electricity|scope1-fleet|other-emissions-calculation","region":"India|European Union|other|unknown"}. Use scope2-electricity when the user asks to quantify emissions from electricity/grid power. Use scope1-fleet for vehicle-fuel emissions calculations. Use other-emissions-calculation for any other request to calculate or recalculate emissions. Otherwise use none. Infer India when a named place is in India, including a state or city. Do not extract numbers, select factors, perform calculations, or answer the user.',
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          recentMessages: messages.slice(-8),
+          hasSavedScope2State: Boolean(scope2State),
+        }),
+      },
+    ],
+    temperature: 0,
+    response_format: { type: "json_object" },
+  });
+  const content = response.choices[0]?.message?.content;
+  if (typeof content !== "string" || !content.trim()) {
+    throw new Error("The emissions intent classifier returned no JSON.");
+  }
+  return parseValidatedModelJson(
+    content,
+    EmissionsIntentSchema,
+    "Emissions intent classification"
+  );
+}
+
+function fallbackEmissionsIntent(
+  text: string,
+  hasScope2State: boolean
+): z.infer<typeof EmissionsIntentSchema> {
+  const mentionsEmissions =
+    /\b(?:emissions?|carbon|greenhouse|GHG|CO2e?|footprint|pollutants?)\b/i.test(
+      text
+    );
+  if (
+    hasScope2State ||
+    isScope2CalculationRequest(text) ||
+    (mentionsEmissions && /\b(?:electricity|grid|power)\b/i.test(text))
+  ) {
+    return {
+      intent: "scope2-electricity",
+      region: "unknown",
+    };
+  }
+  if (isFleetDieselScope1Request(text)) {
+    return {
+      intent: "scope1-fleet",
+      region: "unknown",
+    };
+  }
+  if (
+    /\b(?:emissions?|carbon|greenhouse|GHG|CO2e?|footprint|combustion|fuel|electricity|grid|pollutants?)\b/i.test(
+      text
+    )
+  ) {
+    return {
+      intent: "other-emissions-calculation",
+      region: "unknown",
+    };
+  }
+  return { intent: "none", region: "unknown" };
+}
+
+function looksLikeEmissionsCalculationRequest(text: string): boolean {
+  const mentionsEmissions =
+    /\b(?:emissions?|carbon|greenhouse|GHG|CO2e?|footprint|pollutants?)\b/i.test(
+      text
+    );
+  const requestsQuantity =
+    /\b(?:calculate|compute|estimate|quantify|recalculate|how much|how many|total)\b/i.test(
+      text
+    ) ||
+    /\bwhat\s+(?:is|are)\b[\s\S]{0,100}\b(?:emissions?|carbon|CO2e?|footprint)\b/i.test(
+      text
+    );
+  return mentionsEmissions && requestsQuantity;
+}
+
+async function searchWhitelistedGridSources(
+  region: string | undefined,
+  reportingYear: string
+): Promise<{ status: "unavailable" | "no-usable-source" | "source-found"; urls: string[] }> {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey || !region || !["India", "European Union"].includes(region)) {
+    return { status: "unavailable", urls: [] };
+  }
+
+  const hostAllowed =
+    region === "India"
+      ? (hostname: string) =>
+          hostname === "cea.nic.in" || hostname.endsWith(".cea.nic.in")
+      : (hostname: string) =>
+          hostname === "ember-energy.org" ||
+          hostname.endsWith(".ember-energy.org");
+  try {
+    const client = createProviderClient("openai", apiKey);
+    const response = await client.responses.create({
+      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+      input: `Search only official ${region === "India" ? "CEA" : "Ember"} sources for an electricity grid emissions factor for ${reportingYear}. Do not provide or estimate a factor value. Return search results with source URLs only.`,
+      tools: [{ type: "web_search_preview" }],
+      include: ["web_search_call.action.sources"],
+      max_tool_calls: 3,
+    });
+    const outputItems = response.output as unknown as Array<
+      Record<string, unknown>
+    >;
+    const urls = new Set<string>();
+    for (const item of outputItems) {
+      if (item.type !== "web_search_call" || !item.action) continue;
+      const action = item.action as Record<string, unknown>;
+      if (!Array.isArray(action.sources)) continue;
+      for (const source of action.sources) {
+        if (!source || typeof source !== "object") continue;
+        const url = (source as Record<string, unknown>).url;
+        if (typeof url !== "string") continue;
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol === "https:" && hostAllowed(parsed.hostname)) {
+            urls.add(parsed.toString());
+          }
+        } catch {
+          continue;
+        }
+      }
+    }
+    const sourceUrls = Array.from(urls);
+    return {
+      status: sourceUrls.length > 0 ? "source-found" : "no-usable-source",
+      urls: sourceUrls,
+    };
+  } catch {
+    return { status: "unavailable", urls: [] };
+  }
 }
 
 function getCitedSources(answer: string, sources: WebSource[]): WebSource[] {
@@ -69,6 +453,19 @@ function parseWebUrl(rawUrl: string): URL | null {
   } catch {
     return null;
   }
+}
+
+function createMivesSearchQueries(
+  userRequest: string,
+  plan: MivesSearchPlan
+): string[] {
+  const context = userRequest.replace(/\s+/g, " ").trim().slice(0, 180);
+  const indicatorTerms = plan.indicators.slice(0, 4).join(" ");
+  return [
+    `${context} ${plan.queries[0]} ${indicatorTerms} comparative life cycle assessment`,
+    `${context} ${plan.queries[1]} environmental product declaration EPD government report LCA database`,
+    `${context} ${plan.queries[2] || plan.queries[1]} dataset technical report life cycle inventory ${plan.indicators.slice(0, 2).join(" ")}`,
+  ];
 }
 
 function citeOpenAIAnnotations(
@@ -124,11 +521,8 @@ export async function POST(req: NextRequest) {
     const {
       messages,
       enableWebResearch = true,
-      lcaStandard,
-      gridCarbonIntensity,
-      apiKey,
-      apiProvider = "auto",
-      customModel,
+      scope2State: rawScope2State,
+      scope2Action: rawScope2Action,
     } = body;
 
     if (
@@ -147,6 +541,52 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const parsedScope2State =
+      rawScope2State === undefined
+        ? undefined
+        : Scope2ConversationStateSchema.safeParse(rawScope2State);
+    if (parsedScope2State && !parsedScope2State.success) {
+      return NextResponse.json(
+        { error: "INVALID_SCOPE2_STATE", message: "The saved electricity calculation state is invalid." },
+        { status: 400 }
+      );
+    }
+    const parsedState = parsedScope2State?.data;
+    if (
+      parsedState?.factor?.userProvided &&
+      parsedState.factor.id !== "user-provided"
+    ) {
+      return NextResponse.json(
+        { error: "INVALID_SCOPE2_FACTOR", message: "The saved user-provided factor is invalid." },
+        { status: 400 }
+      );
+    }
+    const canonicalFactor = parsedState?.factor
+      ? parsedState.factor.userProvided
+        ? parsedState.factor
+        : findGridFactorById(parsedState.factor.id)
+      : undefined;
+    if (parsedState?.factor && !canonicalFactor) {
+      return NextResponse.json(
+        { error: "UNKNOWN_SCOPE2_FACTOR", message: "The saved sourced factor is not in the versioned factor table." },
+        { status: 400 }
+      );
+    }
+    const scope2State = parsedState
+      ? { ...parsedState, ...(canonicalFactor ? { factor: canonicalFactor } : {}) }
+      : undefined;
+    const parsedScope2Action =
+      rawScope2Action === undefined
+        ? undefined
+        : Scope2ActionSchema.safeParse(rawScope2Action);
+    if (parsedScope2Action && !parsedScope2Action.success) {
+      return NextResponse.json(
+        { error: "INVALID_SCOPE2_ACTION", message: "The electricity calculation action is invalid." },
+        { status: 400 }
+      );
+    }
+    const scope2Action = parsedScope2Action?.data;
+
     const recentMessages = messages.slice(-14).map((message) => ({
       role: message.role,
       content: message.content.slice(0, 8000),
@@ -158,55 +598,49 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+    const mivesRequest = isMivesAssessmentRequest(lastUserMessage.content);
 
-    let resolvedKey = apiKey?.trim();
-    let provider: Provider = "openai";
+    const configuredProviders: Array<{
+      provider: Provider;
+      key: string | undefined;
+      model: string;
+    }> = [
+      {
+        provider: "openrouter",
+        key: process.env.OPENROUTER_API_KEY,
+        model:
+          process.env.OPENROUTER_MODEL ||
+          "meta-llama/llama-3.3-70b-instruct",
+      },
+      {
+        provider: "groq",
+        key: process.env.GROQ_API_KEY,
+        model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+      },
+      {
+        provider: "openai",
+        key: process.env.OPENAI_API_KEY,
+        model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+      },
+    ];
+    const selectedProvider = configuredProviders.find(({ key }) =>
+      Boolean(key?.trim())
+    );
+    const providerKey = selectedProvider?.key?.trim();
 
-    if (apiProvider !== "auto") {
-      provider = apiProvider;
-      if (!resolvedKey) {
-        resolvedKey =
-          provider === "openrouter"
-            ? process.env.OPENROUTER_API_KEY?.trim()
-            : provider === "groq"
-            ? process.env.GROQ_API_KEY?.trim()
-            : process.env.OPENAI_API_KEY?.trim();
-      }
-    } else if (resolvedKey) {
-      provider = resolvedKey.startsWith("sk-or-")
-        ? "openrouter"
-        : resolvedKey.startsWith("gsk_")
-        ? "groq"
-        : "openai";
-    } else if (process.env.OPENROUTER_API_KEY?.trim()) {
-      resolvedKey = process.env.OPENROUTER_API_KEY.trim();
-      provider = "openrouter";
-    } else if (process.env.GROQ_API_KEY?.trim()) {
-      resolvedKey = process.env.GROQ_API_KEY.trim();
-      provider = "groq";
-    } else if (process.env.OPENAI_API_KEY?.trim()) {
-      resolvedKey = process.env.OPENAI_API_KEY.trim();
-      provider = "openai";
-    }
-
-    if (!resolvedKey) {
+    if (!selectedProvider || !providerKey) {
       return NextResponse.json(
         {
-          error: "API_KEY_MISSING",
+          error: "PROVIDER_KEY_MISSING",
           message:
-            "No API key found. Add a provider key in Settings or configure it in the local .env.local file.",
+            "No provider key is configured. Set OPENROUTER_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY in .env.local (checked in that order).",
         },
         { status: 401 }
       );
     }
+    const provider = selectedProvider.provider;
 
     let customInstructions = SUSTAINABILITY_SYSTEM_PROMPT;
-    if (lcaStandard) {
-      customInstructions += `\n\nPreferred LCA standard: ${lcaStandard}. Apply its relevant boundaries and allocation rules.`;
-    }
-    if (gridCarbonIntensity) {
-      customInstructions += `\nBaseline grid intensity: ${gridCarbonIntensity}. Use this when estimating operational emissions.`;
-    }
     if (!enableWebResearch) {
       customInstructions +=
         "\n\nNo web research is being performed. Do not claim that sources were verified, and do not invent citations.";
@@ -218,8 +652,594 @@ export async function POST(req: NextRequest) {
         const sendEvent = (data: Record<string, unknown>) => {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
         };
+        const emitStructuredFollowUps = async (
+          client: OpenAI,
+          model: string,
+          answer: string
+        ) => {
+          try {
+            const followUps = await createStructuredFollowUps(
+              client,
+              model,
+              lastUserMessage.content,
+              answer
+            );
+            sendEvent({ type: "follow_ups", followUps });
+          } catch {
+            console.error("Chat follow-up generation failed", provider);
+            sendEvent({
+              type: "follow_ups_error",
+              message: "The answer is ready, but follow-up suggestions could not be generated.",
+            });
+          }
+        };
 
+        let isEmissionsRequest = false;
+        let emissionsTraceWritten = false;
+        let emissionsIntentForTrace:
+          | z.infer<typeof EmissionsIntentSchema>
+          | undefined;
+        let intentSourceForTrace: "model" | "safe-fallback" = "model";
         try {
+          let emissionsIntent: z.infer<typeof EmissionsIntentSchema>;
+          let intentSource: "model" | "safe-fallback" = "model";
+          if (mivesRequest) {
+            emissionsIntent = { intent: "none", region: "unknown" };
+          } else {
+            try {
+              emissionsIntent = await classifyEmissionsRequest(
+                createProviderClient(provider, providerKey),
+                selectedProvider.model,
+                recentMessages,
+                scope2State
+              );
+            } catch {
+              intentSource = "safe-fallback";
+              emissionsIntent = fallbackEmissionsIntent(
+                lastUserMessage.content,
+                Boolean(scope2State)
+              );
+              console.warn(
+                "Emissions intent classification unavailable; safe fallback applied.",
+                provider
+              );
+            }
+          }
+          if (
+            !mivesRequest &&
+            emissionsIntent.intent === "none" &&
+            looksLikeEmissionsCalculationRequest(lastUserMessage.content)
+          ) {
+            emissionsIntent = fallbackEmissionsIntent(
+              lastUserMessage.content,
+              Boolean(scope2State)
+            );
+            if (emissionsIntent.intent === "none") {
+              emissionsIntent = {
+                intent: "other-emissions-calculation",
+                region: "unknown",
+              };
+            }
+            intentSource = "safe-fallback";
+          }
+          const scope2CalculationRequest =
+            emissionsIntent.intent === "scope2-electricity" ||
+            (!mivesRequest &&
+              isScope2CalculationRequest(
+                lastUserMessage.content,
+                scope2State
+              ));
+          const fleetCalculationRequest =
+            emissionsIntent.intent === "scope1-fleet" ||
+            (intentSource === "safe-fallback" &&
+              isFleetDieselScope1Request(lastUserMessage.content));
+          const otherEmissionsCalculationRequest =
+            emissionsIntent.intent === "other-emissions-calculation";
+          emissionsIntentForTrace = emissionsIntent;
+          intentSourceForTrace = intentSource;
+          isEmissionsRequest =
+            scope2CalculationRequest ||
+            fleetCalculationRequest ||
+            otherEmissionsCalculationRequest;
+          const traceEmissions = (trace: Record<string, unknown>) => {
+            emissionsTraceWritten = true;
+            console.info(
+              "[emissions-trace]",
+              JSON.stringify({
+                intent: emissionsIntent.intent,
+                intentSource,
+                ...trace,
+              })
+            );
+          };
+
+          if (scope2CalculationRequest) {
+            const text = lastUserMessage.content;
+            const extractedElectricity = extractElectricity(text);
+            const electricity = extractedElectricity ?? scope2State?.electricity;
+            if (!electricity) {
+              traceEmissions({
+                branch: "scope2-missing-electricity",
+                extractedInputs: {
+                  electricity: undefined,
+                  region: extractRegion(text, emissionsIntent.region),
+                  reportingYear: extractReportingYear(text),
+                },
+                resolverResult: { status: "not-run" },
+              });
+              sendEvent({
+                type: "text_delta",
+                delta: "Please provide the electricity use and unit (kWh, MWh, GWh, TWh, or GJ) before calculating Scope 2 emissions.",
+              });
+              sendEvent({ type: "done" });
+              controller.close();
+              return;
+            }
+
+            const region =
+              scope2State?.region || extractRegion(text, emissionsIntent.region);
+            const reportingYear =
+              extractReportingYear(text) || scope2State?.reportingYear;
+            const baseState: Scope2ConversationState = scope2State
+              ? {
+                  ...scope2State,
+                  electricity,
+                  ...(region ? { region } : {}),
+                  ...(reportingYear ? { reportingYear } : {}),
+                  framework: "GHG Protocol",
+                }
+              : makeInitialScope2State(
+                  electricity,
+                  region,
+                  reportingYear
+                );
+            const availableOptions = getScope2FactorOptions(
+              baseState.region,
+              baseState.reportingYear,
+              /\bBRSR\b/i.test(text)
+            );
+            const sourcedOptions = availableOptions.filter(
+              (option): option is Scope2Factor => "value" in option
+            );
+            const selection = buildScope2FactorState(
+              baseState,
+              text,
+              scope2Action,
+              sourcedOptions
+            );
+
+            if (selection.factor) {
+              const report = calculateScope2Report(
+                selection.state,
+                selection.factor
+              );
+              const normalizedMWh = normalizeElectricityToMWh(
+                electricity.value,
+                electricity.unit
+              );
+              const validation = validateNumericProvenance(report.answer, [
+                ...recentMessages.map((message) => message.content),
+                `${electricity.value} ${electricity.unit}`,
+                `${normalizedMWh} MWh`,
+                `${selection.factor.value} ${selection.factor.unit}`,
+                `${selection.factor.source} ${selection.factor.year} ${selection.factor.version} ${selection.factor.notes || ""}`,
+                `${report.state.result?.value ?? ""} ${report.state.result?.unit ?? ""}`,
+              ]);
+              const resolverResult = selection.factor.userProvided
+                ? { status: "user-provided-factor" }
+                : { status: "exact-table-match", factorId: selection.factor.id };
+              traceEmissions({
+                branch: validation.valid
+                  ? "scope2-deterministic"
+                  : "scope2-provenance-block",
+                extractedInputs: {
+                  electricity,
+                  normalizedMWh,
+                  region,
+                  reportingYear,
+                  userFactor: extractUserGridFactor(text),
+                },
+                resolverResult,
+                validation,
+              });
+              if (!validation.valid) {
+                const safeState: Scope2ConversationState = {
+                  ...selection.state,
+                  factor: undefined,
+                  result: undefined,
+                  status: "awaiting-factor",
+                };
+                sendEvent({ type: "scope2_state", state: safeState });
+                sendEvent({
+                  type: "scope2_factor_options",
+                  options: availableOptions,
+                });
+                sendEvent({
+                  type: "text_delta",
+                  delta: "I could not validate every number in the calculation against the supplied inputs and sourced factor, so I did not produce a result. Please choose or provide a verifiable factor.",
+                });
+              } else {
+                sendEvent({ type: "scope2_state", state: report.state });
+                sendEvent({ type: "text_delta", delta: report.answer });
+              }
+            } else {
+              const tableResolution = resolveGridFactor(
+                baseState.region,
+                baseState.reportingYear
+              );
+              const sourceSearch =
+                tableResolution.status === "search-required" &&
+                baseState.region &&
+                baseState.reportingYear &&
+                !scope2Action
+                  ? await searchWhitelistedGridSources(
+                      baseState.region,
+                      baseState.reportingYear
+                    )
+                  : undefined;
+              const waitingState: Scope2ConversationState = {
+                ...selection.state,
+                ...(selection.prompt
+                  ? {}
+                  : { status: "awaiting-factor" as const }),
+              };
+              sendEvent({ type: "scope2_state", state: waitingState });
+              if (waitingState.status === "awaiting-factor") {
+                sendEvent({
+                  type: "scope2_factor_options",
+                  options: availableOptions,
+                });
+              }
+              const unresolvedYear =
+                tableResolution.status === "search-required" &&
+                Boolean(baseState.reportingYear);
+              traceEmissions({
+                branch: "scope2-factor-selection-required",
+                extractedInputs: {
+                  electricity,
+                  normalizedMWh: normalizeElectricityToMWh(
+                    electricity.value,
+                    electricity.unit
+                  ),
+                  region,
+                  reportingYear,
+                  userFactor: extractUserGridFactor(text),
+                },
+                resolverResult: {
+                  status: tableResolution.status,
+                  search: sourceSearch
+                    ? {
+                        status: sourceSearch.status,
+                        officialSourceUrls: sourceSearch.urls,
+                      }
+                    : "not-required",
+                },
+              });
+              sendEvent({
+                type: "text_delta",
+                delta:
+                  (unresolvedYear
+                    ? sourceSearch?.status === "source-found"
+                      ? `I found a potentially relevant official source, but could not verify an exact ${baseState.reportingYear} factor row. Please provide the factor from the source or choose another listed option.`
+                      : `I could not verify a sourced electricity factor for ${baseState.reportingYear}. No factor has been assumed; please provide a factor or choose another listed option.`
+                    : undefined) ||
+                  selection.prompt ||
+                  "Choose an electricity emission factor. No factor has been assumed.",
+              });
+            }
+            sendEvent({ type: "done" });
+            controller.close();
+            return;
+          }
+
+          if (otherEmissionsCalculationRequest) {
+            traceEmissions({
+              branch: "unsupported-emissions-request-ask",
+              extractedInputs: { source: "not-extracted" },
+              resolverResult: { status: "not-run" },
+            });
+            sendEvent({
+              type: "text_delta",
+              delta: "I can’t safely calculate this emissions request from the available deterministic method and sourced factors. Please specify an activity type, its quantity and unit, the reporting period and geography, and a sourced emission factor if one is required.",
+            });
+            sendEvent({ type: "done" });
+            controller.close();
+            return;
+          }
+
+          if (mivesRequest) {
+            if (!enableWebResearch) {
+              throw new Error(
+                "MIVES assessment requires web research. Enable research and retry; no score was produced."
+              );
+            }
+
+            sendEvent({
+              type: "research_status",
+              step: "searching",
+              label: "Planning multi-catalog search",
+              detail:
+                "Identifying comparison indicators and searches for papers, reports, EPDs, LCA databases, and datasets...",
+            });
+
+            const client = createProviderClient(provider, providerKey);
+            const planResponse = await client.chat.completions.create({
+              model: selectedProvider.model,
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    "You are a research search planner. Return only valid JSON. Do not provide findings, facts, citations, or numbers from memory.",
+                },
+                {
+                  role: "user",
+                  content: createMivesSearchPlanPrompt(lastUserMessage.content),
+                },
+              ],
+              temperature: 0,
+              response_format: { type: "json_object" },
+            });
+            const planText = planResponse.choices[0]?.message?.content;
+            if (typeof planText !== "string" || !planText.trim()) {
+              throw new Error("The research model returned no search plan.");
+            }
+            const plan = parseMivesSearchPlan(planText);
+            const queries = createMivesSearchQueries(lastUserMessage.content, plan);
+
+            for (const query of queries) {
+              sendEvent({
+                type: "research_status",
+                step: "searching",
+                label: "Searching research catalogs",
+                detail: "Searching scholarly works, open repositories, technical reports, and dataset registries...",
+                query,
+              });
+            }
+            const searchResult = await searchResearchSources(
+              queries,
+              12,
+              lastUserMessage.content
+            );
+            if (searchResult.failures.length > 0) {
+              sendEvent({
+                type: "research_status",
+                step: "searching",
+                label: "Catalog availability",
+                detail: `Some catalogs were unavailable; continuing with returned results. ${searchResult.failures.slice(0, 3).join("; ")}`,
+              });
+            }
+            if (searchResult.filteredOut > 0) {
+              sendEvent({
+                type: "research_status",
+                step: "searching",
+                label: "Relevance screening",
+                detail: `Excluded ${searchResult.filteredOut} catalog record(s) that did not match the requested product and comparison topic.`,
+              });
+            }
+            if (searchResult.sources.length === 0) {
+              throw new Error(
+                "Web research could not be verified: the available research catalogs returned no records relevant to the requested product and comparison."
+              );
+            }
+
+            sendEvent({
+              type: "research_status",
+              step: "reading",
+              label: "Retrieving open full text and PDFs",
+              detail: `Checking ${searchResult.sources.length} discovered records. Openly licensed full text is preferred; restricted and abstract-only records are not treated as full papers.`,
+            });
+            const retrievedSources = await retrieveResearchSources(
+              searchResult.sources
+            );
+            for (const source of retrievedSources) {
+              sendEvent({
+                type: "research_source",
+                source: {
+                  title: source.title,
+                  url: source.url,
+                  discoverySource: source.discoverySource || "Unknown catalog",
+                  status: source.accessStatus || "abstract-only",
+                  format: source.accessFormat,
+                  pageCount: source.pageCount,
+                  tableCount: source.tables?.length ?? 0,
+                  note: getSourceAccessSummary(source),
+                },
+              });
+            }
+            const sources = retrievedSources
+              .sort(
+                (a, b) =>
+                  Number(b.accessStatus === "full-text") -
+                  Number(a.accessStatus === "full-text")
+              )
+              .slice(0, 8)
+              .map((source, index) => ({ ...source, id: index + 1 }));
+            const fullTextCount = sources.filter(
+              (source) => source.accessStatus === "full-text"
+            ).length;
+            const tableCount = sources.reduce(
+              (total, source) => total + (source.tables?.length ?? 0),
+              0
+            );
+            sendEvent({
+              type: "research_status",
+              step: "reading",
+              label: "Source access results",
+              detail: `Selected ${sources.length} sources for evidence extraction: ${fullTextCount} full-text sources and ${tableCount} extracted table(s). Abstract-only records remain clearly marked.`,
+            });
+
+            const response = await client.chat.completions.create({
+              model: selectedProvider.model,
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    "You extract source evidence only from the provided retrieved text. Do not use model memory, infer missing metadata, normalize units, or invent source details. Return valid JSON only.",
+                },
+                {
+                  role: "user",
+                  content: createMivesResearchPrompt(
+                    lastUserMessage.content,
+                    sources
+                  ),
+                },
+              ],
+              temperature: 0,
+              response_format: { type: "json_object" },
+            });
+            const researchJson = response.choices[0]?.message?.content;
+            if (typeof researchJson !== "string" || !researchJson.trim()) {
+              throw new Error(
+                "MIVES evidence extraction could not be completed because the model returned no structured data."
+              );
+            }
+
+            sendEvent({
+              type: "research_status",
+              step: "analyzing",
+              label: "Validating evidence and calculating MIVES",
+              detail:
+                "Checking extracted values against source text, table locations, units, study context, geography, alternative coverage, and conflicts before calculation...",
+            });
+            const assessment = buildMivesAssessment(researchJson, sources);
+            for (const citation of assessment.citations) {
+              sendEvent({ type: "citation", citation });
+            }
+            for (const finding of assessment.evidenceFindings) {
+              sendEvent({ type: "research_evidence", evidence: finding });
+            }
+            sendEvent({
+              type: "research_status",
+              step: "preparing",
+              label: "Preparing MIVES assessment",
+              detail: "Rendering the deterministic score, evidence, assumptions, and gaps.",
+              isComplete: true,
+            });
+            sendEvent({ type: "text_delta", delta: assessment.content });
+            await emitStructuredFollowUps(
+              client,
+              selectedProvider.model,
+              assessment.content
+            );
+            sendEvent({ type: "done" });
+            controller.close();
+            return;
+          }
+
+          if (fleetCalculationRequest) {
+            const client = createProviderClient(provider, providerKey);
+            const extractionResponse = await client.chat.completions.create({
+              model: selectedProvider.model,
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    "Extract only values explicitly supplied in the conversation. Return a JSON object with exactly these fields: vehicles, kmPerVehicle, kmPerLitre, emissionFactor, emissionFactorUnit. Use numbers for numeric values and null for each missing field. Convert a supplied rate such as 1 litre per 15 km to kmPerLitre: 15. Do not calculate distance, fuel use, or emissions. Copy the emission-factor unit as stated; do not infer one.",
+                },
+                {
+                  role: "user",
+                  content: JSON.stringify(recentMessages),
+                },
+              ],
+              temperature: 0,
+              response_format: { type: "json_object" },
+            });
+            const extractionText =
+              extractionResponse.choices[0]?.message?.content;
+            if (typeof extractionText !== "string" || !extractionText.trim()) {
+              throw new Error("The emissions input extractor returned no JSON.");
+            }
+            const extracted = parseValidatedModelJson(
+              extractionText,
+              FleetEmissionExtractionSchema,
+              "Emissions input extraction"
+            );
+
+            const missingFields = [
+              ["number of vehicles", extracted.vehicles],
+              ["annual kilometres per vehicle", extracted.kmPerVehicle],
+              ["kilometres per litre", extracted.kmPerLitre],
+              ["emission factor", extracted.emissionFactor],
+              ["emission-factor unit", extracted.emissionFactorUnit],
+            ]
+              .filter(([, value]) => value === null)
+              .map(([label]) => label);
+            if (missingFields.length > 0) {
+              traceEmissions({
+                branch: "scope1-missing-inputs",
+                extractedInputs: extracted,
+                resolverResult: { status: "not-applicable" },
+              });
+              sendEvent({
+                type: "text_delta",
+                delta: `To calculate annual Scope 1 emissions, please provide: ${missingFields.join(", ")}.`,
+              });
+              sendEvent({ type: "done" });
+              controller.close();
+              return;
+            }
+
+            const {
+              vehicles,
+              kmPerVehicle,
+              kmPerLitre,
+              emissionFactor,
+              emissionFactorUnit,
+            } = extracted;
+            if (
+              vehicles === null ||
+              kmPerVehicle === null ||
+              kmPerLitre === null ||
+              emissionFactor === null ||
+              emissionFactorUnit === null
+            ) {
+              throw new Error("Required emissions inputs are missing.");
+            }
+            const calculation = calculateFleetDieselScope1({
+              vehicles,
+              kmPerVehicle,
+              kmPerLitre,
+              emissionFactor,
+              emissionFactorUnit,
+            });
+
+            const answer = [
+              `**User-provided inputs:** ${formatNumber(vehicles)} vehicles; ${formatNumber(kmPerVehicle, 6)} km per vehicle annually; ${formatNumber(kmPerLitre, 6)} km per litre; ${formatNumber(emissionFactor, 6)} ${emissionFactorUnit}.`,
+              "",
+              "**Code-calculated steps:**",
+              "",
+              `- Annual distance: ${formatNumber(vehicles)} vehicles x ${formatNumber(kmPerVehicle, 6)} km/vehicle = ${formatNumber(calculation.annualDistanceKm, 6)} km`,
+              `- Annual diesel: ${formatNumber(calculation.annualDistanceKm, 6)} km / ${formatNumber(kmPerLitre, 6)} km/litre = ${formatNumber(calculation.annualFuelLitres, 6)} litres`,
+              `- Annual Scope 1 emissions: ${formatNumber(calculation.annualFuelLitres, 6)} litres x ${formatNumber(emissionFactor, 6)} ${emissionFactorUnit} = **${formatNumber(calculation.annualEmissionsKgCO2e, 2)} kg CO2e (${formatNumber(calculation.annualEmissionsTonnesCO2e, 2)} t CO2e)**`,
+              "",
+              "The result is calculated from the user-provided activity data and emission factor.",
+            ].join("\n");
+            const validation = validateNumericProvenance(answer, [
+              ...recentMessages.map((message) => message.content),
+              `${calculation.annualDistanceKm} ${calculation.annualFuelLitres} ${calculation.annualEmissionsKgCO2e} ${calculation.annualEmissionsTonnesCO2e}`,
+            ]);
+            traceEmissions({
+              branch: validation.valid
+                ? "scope1-deterministic"
+                : "scope1-provenance-block",
+              extractedInputs: extracted,
+              resolverResult: { status: "user-provided-factor" },
+              validation,
+            });
+            if (validation.valid) {
+              sendEvent({ type: "text_delta", delta: answer });
+              await emitStructuredFollowUps(client, selectedProvider.model, answer);
+            } else {
+              sendEvent({
+                type: "text_delta",
+                delta: "I could not validate every number in the calculation against the conversation, so I did not produce a result. Please restate the activity data and emission factor.",
+              });
+            }
+            sendEvent({ type: "done" });
+            controller.close();
+            return;
+          }
+
           if (provider === "openrouter" || provider === "groq") {
             const sources = enableWebResearch
               ? await (async () => {
@@ -254,29 +1274,13 @@ export async function POST(req: NextRequest) {
                     .join("\n\n")}\n\nUse these abstracts as your research evidence. Cite only these sources with their matching numeric markers. Do not claim to have read the full articles. If they do not support a claim, say so.`
                 : "";
             const providerInstructions = `${customInstructions}${sourceContext}`;
-            const client = new OpenAI({
-              apiKey: resolvedKey,
-              ...(provider === "openrouter"
-                ? {
-                    baseURL: "https://openrouter.ai/api/v1",
-                    defaultHeaders: {
-                      "HTTP-Referer": "http://localhost:3000",
-                      "X-Title": "SustainAI Sustainability Research",
-                    },
-                  }
-                : { baseURL: "https://api.groq.com/openai/v1" }),
-            });
-            const model =
-              customModel ||
-              (provider === "openrouter"
-                ? process.env.OPENROUTER_MODEL || "meta-llama/llama-3.3-70b-instruct"
-                : process.env.GROQ_MODEL || "llama-3.3-70b-versatile");
+            const client = createProviderClient(provider, providerKey);
             const chatMessages: ChatCompletionMessageParam[] = [
               { role: "system", content: providerInstructions },
               ...recentMessages,
             ];
             const response = await client.chat.completions.create({
-              model,
+              model: selectedProvider.model,
               messages: chatMessages,
               temperature: 0.3,
               stream: true,
@@ -286,8 +1290,8 @@ export async function POST(req: NextRequest) {
             for await (const chunk of response) {
               const delta = chunk.choices[0]?.delta?.content;
               if (typeof delta !== "string" || !delta) continue;
-              if (enableWebResearch) answer += delta;
-              else sendEvent({ type: "text_delta", delta });
+              answer += delta;
+              if (!enableWebResearch) sendEvent({ type: "text_delta", delta });
             }
 
             if (enableWebResearch) {
@@ -304,17 +1308,18 @@ export async function POST(req: NextRequest) {
               sendEvent({ type: "text_delta", delta: answer });
             }
 
+            await emitStructuredFollowUps(client, selectedProvider.model, answer);
             sendEvent({ type: "done" });
             controller.close();
             return;
           }
 
-          const client = new OpenAI({ apiKey: resolvedKey });
+          const client = createProviderClient(provider, providerKey);
           const openAIInstructions = enableWebResearch
             ? `${customInstructions}\n\nUse the web search tool. Ground factual claims in sources actually opened or cited by that tool. Do not invent citation markers; the application will link returned source citations to the relevant text.`
             : customInstructions;
           const responseStream = await client.responses.create({
-            model: customModel || process.env.OPENAI_MODEL || "gpt-4o-mini",
+            model: selectedProvider.model,
             input: recentMessages,
             instructions: openAIInstructions,
             tools: enableWebResearch ? [{ type: "web_search_preview" }] : undefined,
@@ -421,8 +1426,8 @@ export async function POST(req: NextRequest) {
             if (eventType === "response.output_text.delta") {
               const delta = eventData.delta;
               if (typeof delta === "string") {
-                if (enableWebResearch) answer += delta;
-                else sendEvent({ type: "text_delta", delta });
+                answer += delta;
+                if (!enableWebResearch) sendEvent({ type: "text_delta", delta });
               }
             }
 
@@ -463,16 +1468,40 @@ export async function POST(req: NextRequest) {
             sendEvent({ type: "text_delta", delta: cited.answer });
           }
 
+          await emitStructuredFollowUps(client, selectedProvider.model, answer);
           sendEvent({ type: "done" });
           controller.close();
         } catch (error) {
           const rawMessage =
             error instanceof Error ? error.message : "The request failed.";
-          const message = enableWebResearch
-            ? rawMessage.startsWith("Web research could not be verified")
-              ? rawMessage
-              : "Web research could not be verified because the AI or search provider failed. No answer was generated."
-            : "The AI provider could not complete the response. Please retry.";
+          if (isEmissionsRequest && !emissionsTraceWritten) {
+            console.info(
+              "[emissions-trace]",
+              JSON.stringify({
+                intent: emissionsIntentForTrace?.intent,
+                intentSource: intentSourceForTrace,
+                branch: "emissions-request-error",
+                extractedInputs: {
+                  electricity: extractElectricity(lastUserMessage.content),
+                  region: extractRegion(
+                    lastUserMessage.content,
+                    emissionsIntentForTrace?.region
+                  ),
+                  reportingYear: extractReportingYear(lastUserMessage.content),
+                },
+                resolverResult: { status: "request-failed" },
+              })
+            );
+          }
+          const message = mivesRequest
+            ? `${rawMessage}${/no assessment score|no score/i.test(rawMessage) ? "" : " No assessment score was produced."}`
+            : isEmissionsRequest
+              ? "The emissions calculation could not be validated or completed. No result was produced; please check the inputs and try again."
+              : enableWebResearch
+                ? rawMessage.startsWith("Web research could not be verified")
+                  ? rawMessage
+                  : "Web research could not be verified because the AI or search provider failed. No answer was generated."
+                : "The AI provider could not complete the response. Please retry.";
           console.error("Chat API streaming failed", provider);
           sendEvent({ type: "error", message });
           controller.close();

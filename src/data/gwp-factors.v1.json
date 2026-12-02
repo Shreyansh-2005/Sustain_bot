@@ -1,0 +1,30 @@
+{
+  "schemaVersion": "1.0.0",
+  "horizon": "100-year",
+  "editions": {
+    "AR5": {
+      "source": "IPCC Fifth Assessment Report, Working Group I",
+      "sourceUrl": "https://www.ipcc.ch/report/ar5/wg1/",
+      "year": "2013",
+      "version": "AR5, 100-year horizon",
+      "values": {
+        "CO2": 1,
+        "CH4NonFossil": 28,
+        "CH4Fossil": 30,
+        "N2O": 265
+      }
+    },
+    "AR6": {
+      "source": "IPCC Sixth Assessment Report, Working Group I",
+      "sourceUrl": "https://www.ipcc.ch/report/ar6/wg1/",
+      "year": "2021",
+      "version": "AR6, 100-year horizon",
+      "values": {
+        "CO2": 1,
+        "CH4NonFossil": 27,
+        "CH4Fossil": 29.8,
+        "N2O": 273
+      }
+    }
+  }
+}

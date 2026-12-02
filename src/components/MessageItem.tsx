@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useState } from "react";
-import { Message } from "@/types/chat";
+import { Message, Scope2Action } from "@/types/chat";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { ResearchPanel } from "./ResearchPanel";
 import { CitationList } from "./CitationList";
 import { FollowUpQuestions } from "./FollowUpQuestions";
+import { Scope2Report } from "./Scope2Report";
 import {
   Copy,
   Check,
@@ -20,6 +21,7 @@ import {
 interface MessageItemProps {
   message: Message;
   onFollowUpSelect?: (question: string) => void;
+  onScope2Action?: (action: Scope2Action) => void;
   onRegenerate?: () => void;
   isStreamingThisMessage?: boolean;
 }
@@ -27,6 +29,7 @@ interface MessageItemProps {
 export function MessageItem({
   message,
   onFollowUpSelect,
+  onScope2Action,
   onRegenerate,
   isStreamingThisMessage,
 }: MessageItemProps) {
@@ -155,6 +158,13 @@ export function MessageItem({
           )}
         </div>
 
+        <Scope2Report
+          state={message.scope2State}
+          factorOptions={message.scope2FactorOptions}
+          onAction={(action) => onScope2Action?.(action)}
+          disabled={isStreamingThisMessage}
+        />
+
         {/* 3. Citations & Sources Grid */}
         {message.citations && message.citations.length > 0 && !isStreamingThisMessage && (
           <CitationList
@@ -170,6 +180,11 @@ export function MessageItem({
             questions={message.followUps}
             onSelect={(q) => onFollowUpSelect?.(q)}
           />
+        )}
+        {message.followUpError && !isStreamingThisMessage && (
+          <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
+            {message.followUpError}
+          </p>
         )}
       </div>
     </div>

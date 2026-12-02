@@ -8,12 +8,18 @@ import {
   UploadedFile,
   UserSettings,
   Citation,
+  Scope2Action,
+  Scope2ConversationState,
+  Scope2FactorOption,
+  ResearchEvidenceEvent,
+  ResearchSourceEvent,
 } from "@/types/chat";
 import { Sidebar } from "@/components/Sidebar";
 import { WelcomeScreen } from "@/components/WelcomeScreen";
 import { MessageItem } from "@/components/MessageItem";
 import { ChatInput } from "@/components/ChatInput";
 import { SettingsModal } from "@/components/SettingsModal";
+import { extractTrailingFollowUps } from "@/lib/follow-ups";
 import {
   Menu,
   Plus,
@@ -29,6 +35,28 @@ import {
 const STORAGE_KEY_CONVERSATIONS = "sustainai_conversations_v1";
 const STORAGE_KEY_SETTINGS = "sustainai_settings_v1";
 
+function isScope2FactorOption(value: unknown): value is Scope2FactorOption {
+  if (!value || typeof value !== "object") return false;
+  const option = value as Record<string, unknown>;
+  if (option.id === "user-provided") {
+    return (
+      option.label === "I'll provide my own value" &&
+      option.userProvided === true
+    );
+  }
+  return (
+    typeof option.id === "string" &&
+    typeof option.label === "string" &&
+    typeof option.region === "string" &&
+    typeof option.value === "number" &&
+    (option.unit === "tCO2/MWh" || option.unit === "tCO2e/MWh") &&
+    typeof option.source === "string" &&
+    typeof option.year === "string" &&
+    typeof option.version === "string" &&
+    typeof option.sourceUrl === "string"
+  );
+}
+
 export default function Home() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
@@ -42,11 +70,7 @@ export default function Home() {
   // User Settings state
   const [settings, setSettings] = useState<UserSettings>({
     theme: "light",
-    lcaStandard: "ISO 14040/44",
-    gridCarbonIntensity: "EU Grid (230g CO2/kWh)",
     enableDeepResearch: true,
-    citationStyle: "academic",
-    apiKey: "",
   });
 
   // Streaming abort controller ref
@@ -69,8 +93,18 @@ export default function Home() {
       if (savedSettings) {
         const parsedSettings = JSON.parse(savedSettings);
         if (parsedSettings && typeof parsedSettings === "object") {
-          delete parsedSettings.apiKey;
-          setSettings((prev) => ({ ...prev, ...parsedSettings, apiKey: "" }));
+          const safeSettings: Partial<UserSettings> = {};
+          if (
+            parsedSettings.theme === "light" ||
+            parsedSettings.theme === "dark" ||
+            parsedSettings.theme === "system"
+          ) {
+            safeSettings.theme = parsedSettings.theme;
+          }
+          if (typeof parsedSettings.enableDeepResearch === "boolean") {
+            safeSettings.enableDeepResearch = parsedSettings.enableDeepResearch;
+          }
+          setSettings((prev) => ({ ...prev, ...safeSettings }));
         }
       }
     } catch (e) {
@@ -94,11 +128,9 @@ export default function Home() {
   useEffect(() => {
     if (!hasInitialized) return;
     try {
-      const persistedSettings = { ...settings };
-      delete persistedSettings.apiKey;
       localStorage.setItem(
         STORAGE_KEY_SETTINGS,
-        JSON.stringify(persistedSettings)
+        JSON.stringify(settings)
       );
     } catch (e) {
       console.error("Failed to save settings to local storage:", e);
@@ -228,7 +260,9 @@ export default function Home() {
     userText: string,
     attachments: UploadedFile[] = [],
     enableWebResearch: boolean = true,
-    regenerateLastResponse = false
+    regenerateLastResponse = false,
+    scope2State?: Scope2ConversationState,
+    scope2Action?: Scope2Action
   ) => {
     if (!userText.trim() && attachments.length === 0) return;
     if (isStreaming) {
@@ -261,6 +295,7 @@ export default function Home() {
         createdAt: "Just now",
         updatedAt: new Date().toISOString(),
         messages: [userMessage],
+        ...(scope2State ? { scope2State } : {}),
       };
       updatedConvs = [newConv, ...conversations];
       setActiveConversationId(convId);
@@ -269,6 +304,7 @@ export default function Home() {
         c.id === convId
           ? {
               ...c,
+              ...(scope2State ? { scope2State } : {}),
               messages: regenerateLastResponse
                 ? c.messages.slice(
                     0,
@@ -316,6 +352,8 @@ export default function Home() {
       sourcesAnalyzedCount: 0,
       totalTimeSeconds: 0,
       isComplete: false,
+      sourceAccessEvents: [],
+      evidenceEvents: [],
     };
 
     const initialAssistantMessage: Message = {
@@ -369,21 +407,17 @@ export default function Home() {
         body: JSON.stringify({
           messages: apiMessages,
           enableWebResearch,
-          lcaStandard: settings.lcaStandard,
-          gridCarbonIntensity: settings.gridCarbonIntensity,
-          apiKey: settings.apiKey,
-          apiProvider: settings.apiProvider,
-          customModel: settings.customModel,
+          scope2State: targetConv?.scope2State,
+          scope2Action,
         }),
       });
 
       if (!res.ok) {
         const errorData = await res.json().catch(() => ({}));
-        let errorMessage = errorData.message || `Server error (${res.status})`;
-
-        if (errorData.error === "API_KEY_MISSING" || errorData.error === "OPENAI_API_KEY_MISSING") {
-          errorMessage = `### ⚠️ API Key Missing\n\nAdd your provider key in **Settings** or configure it in the local \`.env.local\` file. Live research is only reported when the provider returns verifiable sources.`;
-        }
+        const errorMessage =
+          typeof errorData.message === "string"
+            ? errorData.message
+            : `Server error (${res.status})`;
 
         setConversations((prev) =>
           prev.map((c) => {
@@ -483,6 +517,132 @@ export default function Home() {
               );
             }
 
+            if (
+              data.type === "research_source" &&
+              data.source &&
+              typeof data.source === "object" &&
+              typeof data.source.title === "string" &&
+              typeof data.source.url === "string" &&
+              typeof data.source.discoverySource === "string" &&
+              typeof data.source.note === "string"
+            ) {
+              const sourceEvent = data.source as ResearchSourceEvent;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id !== convId
+                    ? c
+                    : {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id !== assistantMsgId || !m.research
+                            ? m
+                            : {
+                                ...m,
+                                research: {
+                                  ...m.research,
+                                  sourceAccessEvents: [
+                                    ...(m.research.sourceAccessEvents || []).filter(
+                                      (source) => source.url !== sourceEvent.url
+                                    ),
+                                    sourceEvent,
+                                  ],
+                                  sourcesAnalyzedCount: Math.max(
+                                    m.research.sourcesAnalyzedCount,
+                                    (m.research.sourceAccessEvents || []).length + 1
+                                  ),
+                                },
+                              }
+                        ),
+                      }
+                )
+              );
+            }
+
+            if (
+              data.type === "research_evidence" &&
+              data.evidence &&
+              typeof data.evidence === "object" &&
+              typeof data.evidence.indicator === "string" &&
+              typeof data.evidence.alternative === "string" &&
+              typeof data.evidence.reason === "string"
+            ) {
+              const evidenceEvent = data.evidence as ResearchEvidenceEvent;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id !== convId
+                    ? c
+                    : {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id !== assistantMsgId || !m.research
+                            ? m
+                            : {
+                                ...m,
+                                research: {
+                                  ...m.research,
+                                  evidenceEvents: [
+                                    ...(m.research.evidenceEvents || []),
+                                    evidenceEvent,
+                                  ],
+                                },
+                              }
+                        ),
+                      }
+                )
+              );
+            }
+
+            if (
+              data.type === "scope2_state" &&
+              data.state &&
+              typeof data.state === "object"
+            ) {
+              const nextScope2State =
+                data.state as Scope2ConversationState;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id !== convId
+                    ? c
+                    : {
+                        ...c,
+                        scope2State: nextScope2State,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                scope2State: nextScope2State,
+                                research: undefined,
+                              }
+                            : m
+                        ),
+                      }
+                )
+              );
+            }
+
+            if (
+              data.type === "scope2_factor_options" &&
+              Array.isArray(data.options)
+            ) {
+              const factorOptions = data.options.filter(
+                isScope2FactorOption
+              );
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id !== convId
+                    ? c
+                    : {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, scope2FactorOptions: factorOptions }
+                            : m
+                        ),
+                      }
+                )
+              );
+            }
+
             // B. Live Citation / Source discovered
             if (data.type === "citation" && data.citation) {
               const newCite: Citation = data.citation;
@@ -503,7 +663,10 @@ export default function Home() {
                         research: m.research
                           ? {
                               ...m.research,
-                              sourcesAnalyzedCount: existingCites.length + 1,
+                              sourcesAnalyzedCount: Math.max(
+                                m.research.sourcesAnalyzedCount,
+                                existingCites.length + 1
+                              ),
                             }
                           : undefined,
                       };
@@ -513,21 +676,53 @@ export default function Home() {
               );
             }
 
+            if (data.type === "follow_ups" && Array.isArray(data.followUps)) {
+              const followUps = data.followUps.filter(
+                (question: unknown): question is string =>
+                  typeof question === "string" && question.trim().length > 0
+              );
+              if (followUps.length === 3) {
+                setConversations((prev) =>
+                  prev.map((c) =>
+                    c.id !== convId
+                      ? c
+                      : {
+                          ...c,
+                          messages: c.messages.map((m) =>
+                            m.id === assistantMsgId
+                              ? { ...m, followUps, followUpError: undefined }
+                              : m
+                          ),
+                        }
+                  )
+                );
+              }
+            }
+
+            if (data.type === "follow_ups_error") {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id !== convId
+                    ? c
+                    : {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === assistantMsgId
+                            ? { ...m, followUpError: data.message }
+                            : m
+                        ),
+                      }
+                )
+              );
+            }
+
             // C. Text delta
             if (data.type === "text_delta" && data.delta) {
               accumulatedText += data.delta;
 
-              // Parse and separate any follow_ups block
-              let displayText = accumulatedText;
-              let parsedFollowUps: string[] = [];
-
-              const followUpMatch = accumulatedText.match(/```follow_ups\s*([\s\S]*?)```/);
-              if (followUpMatch) {
-                try {
-                  parsedFollowUps = JSON.parse(followUpMatch[1].trim());
-                  displayText = accumulatedText.replace(/```follow_ups\s*[\s\S]*?```/, "").trim();
-                } catch {}
-              }
+              const parsed = extractTrailingFollowUps(accumulatedText);
+              const displayText = parsed.content;
+              const parsedFollowUps = parsed.followUps;
 
               setConversations((prev) =>
                 prev.map((c) => {
@@ -551,16 +746,9 @@ export default function Home() {
 
             // D. Completion
             if (data.type === "done") {
-              let finalText = accumulatedText;
-              let finalFollowUps: string[] = [];
-
-              const followUpMatch = accumulatedText.match(/```follow_ups\s*([\s\S]*?)```/);
-              if (followUpMatch) {
-                try {
-                  finalFollowUps = JSON.parse(followUpMatch[1].trim());
-                  finalText = accumulatedText.replace(/```follow_ups\s*[\s\S]*?```/, "").trim();
-                } catch {}
-              }
+              const parsed = extractTrailingFollowUps(accumulatedText);
+              const finalText = parsed.content;
+              const finalFollowUps = parsed.followUps;
 
               // Finalize message state
               setConversations((prev) =>
@@ -656,6 +844,27 @@ export default function Home() {
     }
   };
 
+  const handleScope2Action = (
+    action: Scope2Action,
+    state: Scope2ConversationState
+  ) => {
+    const prompts: Record<Scope2Action["type"], string> = {
+      "change-factor": "Change the electricity factor.",
+      "select-factor": "Use the selected electricity factor.",
+      "provide-own-factor": "Use my provided electricity factor.",
+      "change-gwp": "Change the GWP edition.",
+      "select-gwp": `Use GWP ${action.type === "select-gwp" ? action.edition : "AR6"}.`,
+    };
+    handleSendMessage(
+      prompts[action.type],
+      [],
+      false,
+      false,
+      state,
+      action
+    );
+  };
+
   const handleRegenerateLast = () => {
     if (!activeConversation || activeConversation.messages.length === 0) return;
     const lastUserMsg = [...activeConversation.messages]
@@ -748,34 +957,17 @@ export default function Home() {
 
           {/* Right Header Controls */}
           <div className="flex items-center gap-1.5">
-            {/* Active Provider / Configure Key pill */}
+            {/* Server-configured AI provider */}
             <button
               type="button"
               onClick={() => setIsSettingsOpen(true)}
               className="hidden lg:flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono rounded-lg border transition-colors shadow-sm"
-              title="Click to configure API Key & Provider"
+              title="The AI provider is selected from server environment settings"
             >
-              {settings.apiKey?.startsWith("sk-or-") ? (
-                <span className="text-purple-700 dark:text-purple-300 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-purple-500" />
-                  OpenRouter
-                </span>
-              ) : settings.apiKey?.startsWith("gsk_") ? (
-                <span className="text-emerald-700 dark:text-emerald-300 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  Groq LPU
-                </span>
-              ) : settings.apiKey?.startsWith("sk-") ? (
-                <span className="text-blue-700 dark:text-blue-300 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-blue-500" />
-                  OpenAI
-                </span>
-              ) : (
-                <span className="text-emerald-700 dark:text-emerald-300 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  Set Key (OpenRouter/Groq/OpenAI)
-                </span>
-              )}
+              <span className="text-emerald-700 dark:text-emerald-300 flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                Server AI provider
+              </span>
             </button>
 
             {/* Quick theme switcher */}
@@ -863,6 +1055,11 @@ export default function Home() {
                     onFollowUpSelect={(q) =>
                       handleSendMessage(q, [], settings.enableDeepResearch)
                     }
+                    onScope2Action={(action) => {
+                      const state =
+                        activeConversation.scope2State || msg.scope2State;
+                      if (state) handleScope2Action(action, state);
+                    }}
                     onRegenerate={
                       isLastAssistantMessage ? handleRegenerateLast : undefined
                     }

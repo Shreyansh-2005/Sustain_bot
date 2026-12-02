@@ -7,17 +7,19 @@
     "build": "next build",
     "start": "next start --hostname 127.0.0.1",
     "lint": "next lint",
-    "test": "npm run test:emissions",
-    "test:emissions": "tsc --module commonjs --moduleResolution node --target es2022 --outDir .test-build --skipLibCheck --esModuleInterop --types node src/lib/emissions.ts tests/emissions.test.ts && node --test .test-build/tests/emissions.test.js"
+    "test": "npm run test:unit",
+    "test:unit": "tsc --module commonjs --moduleResolution node --target es2022 --resolveJsonModule --outDir .test-build --skipLibCheck --esModuleInterop --types node src/lib/emissions.ts tests/emissions.test.ts src/lib/scope2-chat.ts tests/scope2-chat.test.ts src/lib/mives.ts src/lib/search.ts src/lib/pdf-extraction.ts src/lib/research-sources.ts src/lib/mives-assessment.ts tests/mives-assessment.test.ts tests/pdf-extraction.test.ts tests/research-sources.test.ts src/lib/markdown-lists.ts src/lib/follow-ups.ts tests/chat-presentation.test.ts && node --test .test-build/tests/emissions.test.js .test-build/tests/scope2-chat.test.js .test-build/tests/mives-assessment.test.js .test-build/tests/pdf-extraction.test.js .test-build/tests/research-sources.test.js .test-build/tests/chat-presentation.test.js"
   },
   "dependencies": {
     "clsx": "^2.1.1",
     "lucide-react": "^0.453.0",
     "next": "^14.2.15",
     "openai": "^7.65.0",
+    "pdfjs-dist": "^4.10.38",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "tailwind-merge": "^2.5.4"
+    "tailwind-merge": "^2.5.4",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@types/node": "^20.17.0",

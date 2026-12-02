@@ -85,11 +85,12 @@ export interface MivesOutput {
     xMin: number;
     xMax: number;
     curveShape: CurveShape;
-    C: number;
-    K: number;
-    P: number;
+    C?: number;
+    K?: number;
+    P?: number;
     weight: number;
     parentCriterion: string;
+    parentSubcriterion?: string;
     source: string;
     whyItMatters: string;
     values: Record<string, { raw: number; satisfaction: number }>;
@@ -100,7 +101,7 @@ export interface MivesOutput {
 
 /**
  * Calculates the MIVES value function V(x) in [0, 1]
- * Formula: V = B * [1 - exp(-K * (|diff| / C)^P)]
+ * Formula: V = A + B * [1 - exp(-K * (|diff| / C)^P)]
  */
 export function calculateValueFunction(
   x: number,
@@ -112,6 +113,9 @@ export function calculateValueFunction(
   paramK?: number,
   paramP?: number
 ): number {
+  if (![x, xMin, xMax].every(Number.isFinite) || xMin > xMax) {
+    throw new RangeError("MIVES indicator values and bounds must be finite and ordered.");
+  }
   if (xMin === xMax) return 0.5;
 
   // Handle Linear curve explicitly
@@ -127,27 +131,22 @@ export function calculateValueFunction(
     }
   }
 
-  // Parameter defaults according to MIVES literature (Joglekar et al. 2018; Biswal et al. 2022)
-  let K = paramK;
-  let P = paramP;
   const deltaRange = Math.abs(xMax - xMin);
-  let C = paramC ?? deltaRange;
-  if (C <= 0) C = deltaRange;
-
-  if (curveShape === "convex") {
-    K = K ?? 0.1;
-    P = P ?? 2.3;
-  } else if (curveShape === "concave") {
-    K = K ?? 0.8;
-    P = P ?? 0.8;
-  } else if (curveShape === "s-shaped") {
-    K = K ?? 0.5;
-    P = P ?? 2.0;
-    if (!paramC) C = deltaRange / 2;
-  } else {
-    // default linear fallback
-    K = 0.001;
-    P = 1.0;
+  const C = paramC;
+  const K = paramK;
+  const P = paramP;
+  if (
+    C === undefined ||
+    K === undefined ||
+    P === undefined ||
+    ![C, K, P].every(Number.isFinite) ||
+    C <= 0 ||
+    K <= 0 ||
+    P <= 0
+  ) {
+    throw new Error(
+      "Nonlinear MIVES value functions require explicitly sourced C, K, and P parameters."
+    );
   }
 
   // Calculate scaling factor B so V(Xmax) = 1
@@ -183,6 +182,59 @@ export function executeMivesScore(input: MivesCalculationInput): MivesOutput {
     sensitivityScenarios,
   } = input;
 
+  if (!Array.isArray(criteriaTree) || criteriaTree.length === 0) {
+    throw new Error("At least one MIVES requirement is required.");
+  }
+  if (!Array.isArray(alternatives) || alternatives.length < 2) {
+    throw new Error("At least two alternatives are required for comparison.");
+  }
+
+  const indicatorIds = new Set<string>();
+  const alternativeNames = new Set<string>();
+  for (const criterion of criteriaTree) {
+    if (!Number.isFinite(criterion.weight) || criterion.weight <= 0) {
+      throw new Error(`MIVES requirement "${criterion.name}" needs a positive weight.`);
+    }
+    const groups = criterion.subcriteria?.length
+      ? criterion.subcriteria.map((subcriterion) => {
+          if (!Number.isFinite(subcriterion.weight) || subcriterion.weight <= 0) {
+            throw new Error(`MIVES criterion "${subcriterion.name}" needs a positive weight.`);
+          }
+          return subcriterion.indicators;
+        })
+      : [criterion.indicators ?? []];
+
+    for (const indicators of groups) {
+      for (const indicator of indicators) {
+        if (!indicator.id || indicatorIds.has(indicator.id)) {
+          throw new Error(`MIVES indicator IDs must be present and unique: "${indicator.id}".`);
+        }
+        indicatorIds.add(indicator.id);
+        if (!Number.isFinite(indicator.weight) || indicator.weight <= 0) {
+          throw new Error(`MIVES indicator "${indicator.name}" needs a positive weight.`);
+        }
+      }
+    }
+  }
+
+  if (indicatorIds.size === 0) {
+    throw new Error("At least one MIVES indicator is required.");
+  }
+  for (const alternative of alternatives) {
+    if (!alternative.name || alternativeNames.has(alternative.name)) {
+      throw new Error("MIVES alternative names must be present and unique.");
+    }
+    alternativeNames.add(alternative.name);
+    for (const indicatorId of Array.from(indicatorIds)) {
+      const value = alternative.indicatorValues[indicatorId];
+      if (value === undefined || !Number.isFinite(value)) {
+        throw new Error(
+          `Missing finite value for indicator "${indicatorId}" in alternative "${alternative.name}".`
+        );
+      }
+    }
+  }
+
   // Flatten and normalize indicators
   const flattenedIndicators: Array<{
     indicator: MivesIndicator;
@@ -193,7 +245,7 @@ export function executeMivesScore(input: MivesCalculationInput): MivesOutput {
   }> = [];
 
   // Normalize criteria weights
-  const totalCriteriaWeight = criteriaTree.reduce((sum, c) => sum + c.weight, 0) || 1;
+  const totalCriteriaWeight = criteriaTree.reduce((sum, c) => sum + c.weight, 0);
   const normalizedCriteria = criteriaTree.map((c) => ({
     ...c,
     weight: c.weight / totalCriteriaWeight,
@@ -201,10 +253,10 @@ export function executeMivesScore(input: MivesCalculationInput): MivesOutput {
 
   for (const criterion of normalizedCriteria) {
     if (criterion.subcriteria && criterion.subcriteria.length > 0) {
-      const totalSubWeight = criterion.subcriteria.reduce((s, sc) => s + sc.weight, 0) || 1;
+      const totalSubWeight = criterion.subcriteria.reduce((s, sc) => s + sc.weight, 0);
       for (const sc of criterion.subcriteria) {
         const normSubWeight = (sc.weight / totalSubWeight) * criterion.weight;
-        const totalIndWeight = sc.indicators.reduce((s, ind) => s + ind.weight, 0) || 1;
+        const totalIndWeight = sc.indicators.reduce((s, ind) => s + ind.weight, 0);
         for (const ind of sc.indicators) {
           flattenedIndicators.push({
             indicator: ind,
@@ -216,7 +268,7 @@ export function executeMivesScore(input: MivesCalculationInput): MivesOutput {
         }
       }
     } else if (criterion.indicators && criterion.indicators.length > 0) {
-      const totalIndWeight = criterion.indicators.reduce((s, ind) => s + ind.weight, 0) || 1;
+      const totalIndWeight = criterion.indicators.reduce((s, ind) => s + ind.weight, 0);
       for (const ind of criterion.indicators) {
         flattenedIndicators.push({
           indicator: ind,
@@ -252,10 +304,7 @@ export function executeMivesScore(input: MivesCalculationInput): MivesOutput {
         );
 
         for (const item of critIndicators) {
-          const val =
-            alt.indicatorValues[item.indicator.id] ??
-            alt.indicatorValues[item.indicator.name] ??
-            item.indicator.xMin;
+          const val = alt.indicatorValues[item.indicator.id];
 
           const sat = calculateValueFunction(
             val,
@@ -296,13 +345,11 @@ export function executeMivesScore(input: MivesCalculationInput): MivesOutput {
   });
 
   // Prepare indicator summary table data
-  const indicatorTable = flattenedIndicators.map(({ indicator, criterionName, normalizedGlobalWeight }) => {
+  const indicatorTable = flattenedIndicators.map(
+    ({ indicator, criterionName, subcriterionName, normalizedGlobalWeight }) => {
     const valuesRecord: Record<string, { raw: number; satisfaction: number }> = {};
     alternatives.forEach((alt) => {
-      const raw =
-        alt.indicatorValues[indicator.id] ??
-        alt.indicatorValues[indicator.name] ??
-        indicator.xMin;
+      const raw = alt.indicatorValues[indicator.id];
 
       const satisfaction = calculateValueFunction(
         raw,
@@ -320,7 +367,6 @@ export function executeMivesScore(input: MivesCalculationInput): MivesOutput {
       };
     });
 
-    const delta = Math.abs(indicator.xMax - indicator.xMin);
     return {
       id: indicator.id,
       name: indicator.name,
@@ -329,52 +375,20 @@ export function executeMivesScore(input: MivesCalculationInput): MivesOutput {
       xMin: indicator.xMin,
       xMax: indicator.xMax,
       curveShape: indicator.curveShape,
-      C: indicator.C ?? delta,
-      K: indicator.K ?? (indicator.curveShape === "convex" ? 0.1 : indicator.curveShape === "concave" ? 0.8 : 0.001),
-      P: indicator.P ?? (indicator.curveShape === "convex" ? 2.3 : indicator.curveShape === "concave" ? 0.8 : 1.0),
+      C: indicator.C,
+      K: indicator.K,
+      P: indicator.P,
       weight: parseFloat((normalizedGlobalWeight * 100).toFixed(1)),
       parentCriterion: criterionName,
-      source: indicator.source || "Literature baseline (Joglekar et al. 2018)",
+      parentSubcriterion: subcriterionName,
+      source: indicator.source || "Not specified",
       whyItMatters: indicator.whyItMatters || `Measures ${indicator.name} within ${criterionName}.`,
       values: valuesRecord,
     };
-  });
+    }
+  );
 
-  // Sensitivity Scenarios (default to Environment-First and Economic-First if not provided)
-  const defaultScenarios = [
-    {
-      name: "Environmental Priority (50% Env / 20% Econ / 15% Soc / 15% Tech)",
-      criteriaWeights: {
-        Environmental: 0.50,
-        Economic: 0.20,
-        Social: 0.15,
-        Technical: 0.15,
-      },
-    },
-    {
-      name: "Economic Priority (50% Econ / 20% Env / 15% Soc / 15% Tech)",
-      criteriaWeights: {
-        Economic: 0.50,
-        Environmental: 0.20,
-        Social: 0.15,
-        Technical: 0.15,
-      },
-    },
-    {
-      name: "Equal Weighting (25% across all 4 criteria)",
-      criteriaWeights: {
-        Economic: 0.25,
-        Environmental: 0.25,
-        Social: 0.25,
-        Technical: 0.25,
-      },
-    },
-  ];
-
-  const scenariosToRun =
-    sensitivityScenarios && sensitivityScenarios.length >= 2
-      ? sensitivityScenarios
-      : defaultScenarios;
+  const scenariosToRun = sensitivityScenarios ?? [];
 
   const baselineLeader = scoredAlts[0]?.name;
 

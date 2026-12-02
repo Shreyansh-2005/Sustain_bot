@@ -5,7 +5,26 @@ export interface WebSource {
   snippet: string;
   source: string;
   year: string;
-  type: "journal";
+  type?: "journal" | "report" | "standard" | "lca-database" | "dataset" | "epd";
+  doi?: string;
+  discoverySource?: string;
+  accessStatus?: "full-text" | "abstract-only" | "metadata-only" | "failed" | "restricted";
+  accessFormat?: "pdf" | "xml" | "html" | "text" | "abstract" | "dataset";
+  accessNote?: string;
+  retrievalUrl?: string;
+  retrievalUrls?: string[];
+  pageCount?: number;
+  license?: string;
+  retrievedText?: string;
+  tables?: ExtractedResearchTable[];
+}
+
+export interface ExtractedResearchTable {
+  title: string;
+  headers: string[];
+  rows: string[][];
+  context: string;
+  pageNumber?: number;
 }
 
 interface CrossrefWork {
@@ -107,6 +126,7 @@ export async function searchScientificSources(
       source: container || "Journal article",
       year,
       type: "journal",
+      doi,
     });
 
     if (sources.length >= limit) break;

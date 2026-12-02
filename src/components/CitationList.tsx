@@ -24,7 +24,11 @@ export function CitationList({
       case "report":
         return <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />;
       case "lca-database":
+      case "dataset":
         return <FileSpreadsheet className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />;
+      case "epd":
+      case "standard":
+        return <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />;
       default:
         return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />;
     }
@@ -38,6 +42,12 @@ export function CitationList({
         return "Report";
       case "lca-database":
         return "LCI Database";
+      case "dataset":
+        return "Dataset";
+      case "epd":
+        return "EPD";
+      case "standard":
+        return "Standard";
       default:
         return "Web Source";
     }
@@ -105,6 +115,14 @@ export function CitationList({
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-1 truncate">
                   {cite.source} • <span className="font-mono">{cite.year}</span>
                 </p>
+                {cite.accessStatus && (
+                  <p className="text-[10px] text-zinc-400 dark:text-zinc-500 mt-1">
+                    Accessed: {cite.accessStatus}
+                    {cite.accessFormat ? ` (${cite.accessFormat})` : ""}
+                    {cite.pageCount ? ` · ${cite.pageCount} pages` : ""}
+                    {cite.tableCount ? ` · ${cite.tableCount} tables` : ""}
+                  </p>
+                )}
 
                 {/* Key Findings Snippet */}
                 {cite.snippet && (

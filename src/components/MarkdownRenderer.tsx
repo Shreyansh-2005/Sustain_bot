@@ -2,6 +2,7 @@
 
 import React, { useMemo } from "react";
 import { Copy, Check } from "lucide-react";
+import { parseNumberedListBlock } from "@/lib/markdown-lists";
 
 interface MarkdownRendererProps {
   content: string;
@@ -149,21 +150,27 @@ export function MarkdownRenderer({
 
       // Numbered lists (1. 2. 3.)
       if (/^\d+\.\s/.test(trimmed)) {
-        const items = trimmed.split("\n");
+        const items = parseNumberedListBlock(trimmed);
         return (
           <ol key={`ol-${blockIdx}`} className="my-2.5 space-y-2 text-zinc-700 dark:text-zinc-300 text-sm leading-relaxed">
             {items.map((item, itemIdx) => {
-              const numMatch = item.match(/^(\d+)\.\s+(.*)/);
-              if (!numMatch) return null;
-              const [, num, text] = numMatch;
               return (
                 <li key={`oli-${itemIdx}`} className="flex items-start gap-2.5">
                   <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 flex-shrink-0 mt-0.5">
-                    {num}
+                    {item.number}
                   </span>
-                  <span className="flex-1 pt-0.5">
-                    {renderInline(text, onCitationClick, activeCitationId)}
-                  </span>
+                  <div className="flex-1 pt-0.5">
+                    <span>{renderInline(item.text, onCitationClick, activeCitationId)}</span>
+                    {item.details.length > 0 && (
+                      <ul className="mt-1 ml-4 list-disc space-y-1">
+                        {item.details.map((detail, detailIdx) => (
+                          <li key={`detail-${detailIdx}`}>
+                            {renderInline(detail, onCitationClick, activeCitationId)}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
                 </li>
               );
             })}

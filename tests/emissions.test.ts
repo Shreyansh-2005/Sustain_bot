@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   assertCalorificBasisMatch,
   calculateCo2e,
+  calculateFleetDieselScope1,
   calculateIntensity,
   calculateScope2,
   CalorificBasisMismatchError,
@@ -127,4 +128,19 @@ test("output intensity divides Scope 1+2 tCO2e by user-provided output", () => {
 
   assert.equal(result.outputIntensity?.value, 3);
   assert.equal(result.outputIntensity?.unit, "tCO2e/units");
+});
+
+test("fleet diesel Scope 1 emissions use unrounded intermediate values", () => {
+  const result = calculateFleetDieselScope1({
+    vehicles: 5,
+    kmPerVehicle: 20_000,
+    kmPerLitre: 15,
+    emissionFactor: 2.68,
+    emissionFactorUnit: "kg CO2e/litre",
+  });
+
+  assert.equal(result.annualDistanceKm, 100_000);
+  assert.equal(result.annualFuelLitres, 100_000 / 15);
+  assert.equal(result.annualEmissionsKgCO2e.toFixed(2), "17866.67");
+  assert.equal(result.annualEmissionsTonnesCO2e.toFixed(2), "17.87");
 });

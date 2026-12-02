@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   Loader2,
   Compass,
+  ExternalLink,
 } from "lucide-react";
 
 interface ResearchPanelProps {
@@ -148,6 +149,81 @@ export function ResearchPanel({ research, isStreaming }: ResearchPanelProps) {
                     <Search className="w-2.5 h-2.5 text-zinc-400" />
                     <span className="truncate max-w-[260px]">{query}</span>
                   </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {research.sourceAccessEvents && research.sourceAccessEvents.length > 0 && (
+            <div className="pt-2 border-t border-zinc-200/60 dark:border-zinc-800/60">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 block mb-1.5">
+                Sources accessed
+              </span>
+              <div className="space-y-1.5">
+                {research.sourceAccessEvents.map((source) => (
+                  <div
+                    key={source.url}
+                    className="rounded-md border border-zinc-200/70 dark:border-zinc-800 px-2 py-1.5 text-[11px]"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                        {source.title}
+                      </span>
+                      <a
+                        href={source.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-zinc-400 hover:text-emerald-600 dark:hover:text-emerald-400"
+                        aria-label={`Open ${source.title}`}
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                    <p className="mt-0.5 text-zinc-500 dark:text-zinc-400">
+                      {source.discoverySource} · {source.status}
+                      {source.format ? ` (${source.format})` : ""}
+                      {source.pageCount ? ` · ${source.pageCount} pages` : ""}
+                      {source.tableCount ? ` · ${source.tableCount} tables` : ""}
+                    </p>
+                    <p className="mt-0.5 text-zinc-500 dark:text-zinc-400">
+                      {source.note}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {research.evidenceEvents && research.evidenceEvents.length > 0 && (
+            <div className="pt-2 border-t border-zinc-200/60 dark:border-zinc-800/60">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 block mb-1.5">
+                Extracted evidence decisions
+              </span>
+              <div className="space-y-1.5">
+                {research.evidenceEvents.map((evidence, index) => (
+                  <div
+                    key={`${evidence.sourceUrl}-${evidence.indicator}-${evidence.alternative}-${index}`}
+                    className="rounded-md border border-zinc-200/70 dark:border-zinc-800 px-2 py-1.5 text-[11px]"
+                  >
+                    <p className="text-zinc-700 dark:text-zinc-300">
+                      <span className="font-semibold uppercase">{evidence.status}</span>
+                      {" · "}{evidence.alternative} / {evidence.indicator}
+                      {evidence.value !== undefined
+                        ? `: ${evidence.value}${evidence.unit ? ` ${evidence.unit}` : ""}`
+                        : ""}
+                    </p>
+                    <p className="mt-0.5 text-zinc-500 dark:text-zinc-400">
+                      {evidence.sourceTitle} · {evidence.location}
+                    </p>
+                    <p className="mt-0.5 text-zinc-500 dark:text-zinc-400">
+                      {evidence.reason}
+                    </p>
+                    {evidence.excerpt && (
+                      <p className="mt-0.5 italic text-zinc-500 dark:text-zinc-400 line-clamp-2">
+                        “{evidence.excerpt}”
+                      </p>
+                    )}
+                  </div>
                 ))}
               </div>
             </div>
